@@ -1,12 +1,24 @@
-.PHONY: dev-web build-web test-embed 
+.PHONY: dev-web build-web build lint vet test test-embed check
 
 dev-web:
-	cd web && pnpm dev 
+	pnpm --dir web dev
 
 build-web:
-	cd web && pnpm build
+	pnpm --dir web build
 
-test-embed: build-web
-	go test ./web 
+build: build-web
+	go build ./...
 
+lint: build-web
+	pnpm --dir web lint
+	go vet ./...
 
+vet: build-web
+	go vet ./...
+
+test: build-web
+	go test ./...
+
+test-embed: test
+
+check: lint test
