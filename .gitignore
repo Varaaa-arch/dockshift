@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Build output
+bin/
+dist/
+*.tsbuildinfo
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+
+# Coverage
+coverage/
+
+# Editor and IDE
+.idea/
+.vscode/
+*.swp
+
+# Operating system
+.DS_Store
