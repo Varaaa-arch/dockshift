@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"dockshift/internal/router"
 	"dockshift/internal/storage"
 	"dockshift/migrations"
 )
@@ -46,7 +47,7 @@ func run() error {
 
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           http.NotFoundHandler(),
+		Handler:           router.New(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
