@@ -71,3 +71,91 @@ func TestRequestIDGenerated(t *testing.T) {
 		t.Errorf("expected 200, got %d", rec.Code)
 	}
 }
+
+func TestRouteSeparation(t *testing.T) {
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		headerName string
+		token      string
+		wantStatus int
+	}{
+		{
+			name:       "public login",
+			method:     http.MethodPost,
+			path:       "/api/v1/auth/login",
+			wantStatus: http.StatusNotImplemented,
+		},
+		{
+			name:       "project without token",
+			method:     http.MethodGet,
+			path:       "/api/v1/projects",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "project with unverified token",
+			method:     http.MethodGet,
+			path:       "/api/v1/projects",
+			headerName: "Authorization",
+			token:      "Bearer dummy-token",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "node without token",
+			method:     http.MethodGet,
+			path:       "/api/v1/nodes",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "deployment without token",
+			method:     http.MethodGet,
+			path:       "/api/v1/deployments",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "agent without token",
+			method:     http.MethodPost,
+			path:       "/api/v1/agent/heartbeat",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "agent with unverified token",
+			method:     http.MethodPost,
+			path:       "/api/v1/agent/heartbeat",
+			headerName: "X-Agent-Token",
+			token:      "dummy-token",
+			wantStatus: http.StatusUnauthorized,
+		},
+	}
+
+	handler := New()
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(
+				tt.method,
+				tt.path,
+				nil,
+			)
+
+			if tt.headerName != "" {
+				req.Header.Set(
+					tt.headerName,
+					tt.token,
+				)
+			}
+
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != tt.wantStatus {
+				t.Errorf(
+					"expected %d, got %d",
+					tt.wantStatus,
+					rec.Code,
+				)
+			}
+		})
+	}
+}

@@ -4,6 +4,9 @@ import (
 	"net/http"
 	"time"
 
+	"dockshift/internal/handler"
+	authmiddleware "dockshift/internal/middleware"
+
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 )
@@ -16,6 +19,27 @@ func New() http.Handler {
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.Timeout(60 * time.Second))
+
+	r.Route("/api/v1", func(r chi.Router) {
+		// Public routes
+		r.Post("/auth/login", handler.NotImplemented)
+
+		// Protected control plane routes
+		r.Group(func(r chi.Router) {
+			r.Use(authmiddleware.RequireBearer)
+
+			r.Get("/projects", handler.NotImplemented)
+			r.Get("/nodes", handler.NotImplemented)
+			r.Get("/deployments", handler.NotImplemented)
+		})
+
+		// Agent routes
+		r.Route("/agent", func(r chi.Router) {
+			r.Use(authmiddleware.RequireAgentToken)
+
+			r.Post("/heartbeat", handler.NotImplemented)
+		})
+	})
 
 	r.NotFound(http.NotFound)
 
