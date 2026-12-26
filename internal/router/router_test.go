@@ -3,6 +3,7 @@ package router
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5/middleware"
@@ -13,7 +14,7 @@ func TestNotFound(t *testing.T) {
 
 	req := httptest.NewRequest(
 		http.MethodGet,
-		"/unknown",
+		"/api/v1/unknown",
 		nil,
 	)
 
@@ -43,8 +44,8 @@ func TestRequestID(t *testing.T) {
 
 	handler.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusNotFound {
-		t.Errorf("expected 404, got %d", rec.Code)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d", rec.Code)
 	}
 }
 
@@ -174,5 +175,32 @@ func TestHealthRoute(t *testing.T) {
 
 	if rec.Code != http.StatusOK {
 		t.Errorf("expected status 200, got %d", rec.Code)
+	}
+}
+
+func TestAPIDoesNotFallbackToSPA(t *testing.T) {
+	r := New()
+
+	req := httptest.NewRequest(
+		http.MethodGet,
+		"/api/v1/unknown",
+		nil,
+	)
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Errorf(
+			"expected 404, got %d",
+			rec.Code,
+		)
+	}
+
+	if strings.Contains(
+		rec.Header().Get("Content-Type"),
+		"text/html",
+	) {
+		t.Error("API route must not return SPA HTML")
 	}
 }

@@ -2,10 +2,12 @@ package router
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
 	"dockshift/internal/handler"
 	authmiddleware "dockshift/internal/middleware"
+	"dockshift/internal/ui"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -44,7 +46,17 @@ func New() http.Handler {
 		})
 	})
 
-	r.NotFound(http.NotFound)
+	frontend := ui.Handler()
+
+	r.NotFound(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/api/v1" ||
+			strings.HasPrefix(req.URL.Path, "/api/v1/") {
+			http.NotFound(w, req)
+			return
+		}
+
+		frontend.ServeHTTP(w, req)
+	})
 
 	return r
 }

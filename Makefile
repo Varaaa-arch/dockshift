@@ -1,4 +1,4 @@
-.PHONY: dev-web build-web build lint vet test test-embed check
+.PHONY: dev-web build-web sync-web build lint vet test test-embed check
 
 dev-web:
 	pnpm --dir web dev
@@ -6,17 +6,22 @@ dev-web:
 build-web:
 	pnpm --dir web build
 
-build: build-web
+sync-web: build-web
+	rm -rf internal/ui/dist
+	mkdir -p internal/ui/dist
+	cp -R web/dist/. internal/ui/dist/
+
+build: sync-web
 	go build ./...
 
-lint: build-web
+lint: sync-web
 	pnpm --dir web lint
 	go vet ./...
 
-vet: build-web
+vet: sync-web
 	go vet ./...
 
-test: build-web
+test: sync-web
 	go test ./...
 
 test-embed: test
