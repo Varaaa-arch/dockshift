@@ -21,6 +21,9 @@ func New() http.Handler {
 	r.Use(middleware.Timeout(60 * time.Second))
 
 	r.Route("/api/v1", func(r chi.Router) {
+
+		r.Get("/health", handler.Health)
+
 		// Public routes
 		r.Post("/auth/login", handler.NotImplemented)
 

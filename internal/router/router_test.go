@@ -159,3 +159,20 @@ func TestRouteSeparation(t *testing.T) {
 		})
 	}
 }
+
+func TestHealthRoute(t *testing.T) {
+	r := New()
+
+	req := httptest.NewRequest(
+		http.MethodGet,
+		"/api/v1/health",
+		nil,
+	)
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected status 200, got %d", rec.Code)
+	}
+}
