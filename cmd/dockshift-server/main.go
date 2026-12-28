@@ -51,6 +51,12 @@ func run() error {
 	userRepo := repository.NewUserRepository(db)
 	userService := service.NewUserService(userRepo)
 
+	nodeRepo := repository.NewNodeRepository(db)
+	nodeService := service.NewNodeService(nodeRepo)
+
+	pairingRepo := repository.NewPairingRepository(db)
+	pairingService := service.NewPairingService(pairingRepo)
+
 	tokens := security.NewTokenManager(24 * time.Hour)
 
 	adminEmail := os.Getenv("DOCKSHIFT_ADMIN_EMAIL")
@@ -76,8 +82,13 @@ func run() error {
 	}
 
 	server := &http.Server{
-		Addr:              addr,
-		Handler:           router.NewWithAuth(userService, tokens),
+		Addr: addr,
+		Handler: router.NewWithServices(
+			userService,
+			tokens,
+			pairingService,
+			nodeService,
+		),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,

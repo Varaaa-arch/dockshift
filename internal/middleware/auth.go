@@ -2,18 +2,29 @@ package middleware
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"net/http"
 	"strings"
 
 	"dockshift/internal/security"
+	"dockshift/internal/service"
 )
 
 type contextKey string
 
-const userIDKey contextKey = "userID"
+const (
+	userIDKey contextKey = "userID"
+	nodeIDKey contextKey = "nodeID"
+)
 
 func UserID(ctx context.Context) (string, bool) {
 	id, ok := ctx.Value(userIDKey).(string)
+	return id, ok
+}
+
+func NodeID(ctx context.Context) (string, bool) {
+	id, ok := ctx.Value(nodeIDKey).(string)
 	return id, ok
 }
 
@@ -29,8 +40,7 @@ func RequireBearer(
 				r.Header.Get("Authorization"),
 				"Bearer ",
 			)
-
-			if !ok || strings.TrimSpace(token) == "" {
+			if !ok || strings.TrimSpace(token) == "" || tokens == nil {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
@@ -52,27 +62,56 @@ func RequireBearer(
 	}
 }
 
-func RequireAgentToken(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(
-		w http.ResponseWriter,
-		r *http.Request,
-	) {
-		token := r.Header.Get("X-Agent-Token")
+func RequireAgentToken(
+	nodes *service.NodeService,
+) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(
+			w http.ResponseWriter,
+			r *http.Request,
+		) {
+			token := r.Header.Get("X-Agent-Token")
 
-		if strings.TrimSpace(token) == "" {
-			http.Error(
-				w,
-				"unauthorized",
-				http.StatusUnauthorized,
+			if nodes == nil {
+				http.Error(
+					w,
+					"authentication unavailable",
+					http.StatusServiceUnavailable,
+				)
+				return
+			}
+
+			tokenHash, err := security.HashAgentToken(token)
+			if err != nil {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+
+			node, err := nodes.FindByTokenHash(
+				r.Context(),
+				tokenHash,
 			)
-			return
-		}
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
 
-		// Agent token validation belum diimplementasikan.
-		http.Error(
-			w,
-			"unauthorized",
-			http.StatusUnauthorized,
-		)
-	})
+				http.Error(
+					w,
+					"internal server error",
+					http.StatusInternalServerError,
+				)
+				return
+			}
+
+			ctx := context.WithValue(
+				r.Context(),
+				nodeIDKey,
+				node.ID,
+			)
+
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
 }
