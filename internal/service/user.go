@@ -19,6 +19,9 @@ var (
 	ErrInvalidPasswordHash = errors.New("password hash is required")
 	ErrInvalidUserRole     = errors.New("user role is required")
 	ErrInvalidUserID       = errors.New("user ID is required")
+	ErrInvalidCredentials  = errors.New("invalid email or password")
+
+	dummyPasswordHash = mustDummyPasswordHash()
 )
 
 type UserService struct {
@@ -102,6 +105,32 @@ func (s *UserService) FindByEmail(
 	return user, nil
 }
 
+func (s *UserService) Authenticate(
+	ctx context.Context,
+	email string,
+	password string,
+) (*repository.User, error) {
+	user, err := s.FindByEmail(ctx, email)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) ||
+			errors.Is(err, ErrInvalidEmail) {
+			_ = security.VerifyPassword(dummyPasswordHash, password)
+			return nil, ErrInvalidCredentials
+		}
+
+		return nil, fmt.Errorf("authenticate user: %w", err)
+	}
+
+	if err := security.VerifyPassword(
+		user.PasswordHash,
+		password,
+	); err != nil {
+		return nil, ErrInvalidCredentials
+	}
+
+	return user, nil
+}
+
 func (s *UserService) SeedAdmin(
 	ctx context.Context,
 	email string,
@@ -149,4 +178,15 @@ func (s *UserService) SeedAdmin(
 	}
 
 	return nil
+}
+
+func mustDummyPasswordHash() string {
+	hash, err := security.HashPassword(
+		"dockshift-dummy-password",
+	)
+	if err != nil {
+		panic(err)
+	}
+
+	return hash
 }

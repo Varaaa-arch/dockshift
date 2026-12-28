@@ -7,15 +7,21 @@ import (
 
 	"dockshift/internal/handler"
 	authmiddleware "dockshift/internal/middleware"
+	"dockshift/internal/security"
+	"dockshift/internal/service"
 	"dockshift/internal/ui"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 )
 
-func New() http.Handler {
+func NewWithAuth(
+	users *service.UserService,
+	tokens *security.TokenManager,
+) http.Handler {
 	r := chi.NewRouter()
 
+	authHandler := handler.NewAuthHandler(users, tokens)
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Logger)
@@ -27,11 +33,11 @@ func New() http.Handler {
 		r.Get("/health", handler.Health)
 
 		// Public routes
-		r.Post("/auth/login", handler.NotImplemented)
+		r.Post("/auth/login", authHandler.Login)
 
 		// Protected control plane routes
 		r.Group(func(r chi.Router) {
-			r.Use(authmiddleware.RequireBearer)
+			r.Use(authmiddleware.RequireBearer(tokens))
 
 			r.Get("/projects", handler.NotImplemented)
 			r.Get("/nodes", handler.NotImplemented)
@@ -59,4 +65,11 @@ func New() http.Handler {
 	})
 
 	return r
+}
+
+func New() http.Handler {
+	return NewWithAuth(
+		nil,
+		security.NewTokenManager(24*time.Hour),
+	)
 }

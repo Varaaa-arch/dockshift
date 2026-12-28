@@ -13,6 +13,7 @@ import (
 
 	"dockshift/internal/repository"
 	"dockshift/internal/router"
+	"dockshift/internal/security"
 	"dockshift/internal/service"
 	"dockshift/internal/storage"
 	"dockshift/migrations"
@@ -47,6 +48,11 @@ func run() error {
 
 	log.Println("database initialized")
 
+	userRepo := repository.NewUserRepository(db)
+	userService := service.NewUserService(userRepo)
+
+	tokens := security.NewTokenManager(24 * time.Hour)
+
 	adminEmail := os.Getenv("DOCKSHIFT_ADMIN_EMAIL")
 	adminPassword := os.Getenv("DOCKSHIFT_ADMIN_PASSWORD")
 
@@ -57,9 +63,6 @@ func run() error {
 					"DOCKSHIFT_ADMIN_PASSWORD are required",
 			)
 		}
-
-		userRepo := repository.NewUserRepository(db)
-		userService := service.NewUserService(userRepo)
 
 		if err := userService.SeedAdmin(
 			ctx,
@@ -74,7 +77,7 @@ func run() error {
 
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           router.New(),
+		Handler:           router.NewWithAuth(userService, tokens),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,

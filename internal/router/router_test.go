@@ -83,10 +83,10 @@ func TestRouteSeparation(t *testing.T) {
 		wantStatus int
 	}{
 		{
-			name:       "public login",
+			name:       "public login without configured auth",
 			method:     http.MethodPost,
 			path:       "/api/v1/auth/login",
-			wantStatus: http.StatusNotImplemented,
+			wantStatus: http.StatusServiceUnavailable,
 		},
 		{
 			name:       "project without token",
