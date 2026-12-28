@@ -11,7 +11,9 @@ import (
 	"syscall"
 	"time"
 
+	"dockshift/internal/repository"
 	"dockshift/internal/router"
+	"dockshift/internal/service"
 	"dockshift/internal/storage"
 	"dockshift/migrations"
 )
@@ -44,6 +46,31 @@ func run() error {
 	}
 
 	log.Println("database initialized")
+
+	adminEmail := os.Getenv("DOCKSHIFT_ADMIN_EMAIL")
+	adminPassword := os.Getenv("DOCKSHIFT_ADMIN_PASSWORD")
+
+	if adminEmail != "" || adminPassword != "" {
+		if adminEmail == "" || adminPassword == "" {
+			return errors.New(
+				"both DOCKSHIFT_ADMIN_EMAIL and " +
+					"DOCKSHIFT_ADMIN_PASSWORD are required",
+			)
+		}
+
+		userRepo := repository.NewUserRepository(db)
+		userService := service.NewUserService(userRepo)
+
+		if err := userService.SeedAdmin(
+			ctx,
+			adminEmail,
+			adminPassword,
+		); err != nil {
+			return fmt.Errorf("initialize admin: %w", err)
+		}
+
+		log.Println("admin seed completed")
+	}
 
 	server := &http.Server{
 		Addr:              addr,
