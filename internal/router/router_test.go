@@ -83,10 +83,10 @@ func TestRouteSeparation(t *testing.T) {
 		wantStatus int
 	}{
 		{
-			name:       "public login",
+			name:       "public login without configured auth",
 			method:     http.MethodPost,
 			path:       "/api/v1/auth/login",
-			wantStatus: http.StatusNotImplemented,
+			wantStatus: http.StatusServiceUnavailable,
 		},
 		{
 			name:       "project without token",
@@ -118,7 +118,7 @@ func TestRouteSeparation(t *testing.T) {
 			name:       "agent without token",
 			method:     http.MethodPost,
 			path:       "/api/v1/agent/heartbeat",
-			wantStatus: http.StatusUnauthorized,
+			wantStatus: http.StatusServiceUnavailable,
 		},
 		{
 			name:       "agent with unverified token",
@@ -126,7 +126,7 @@ func TestRouteSeparation(t *testing.T) {
 			path:       "/api/v1/agent/heartbeat",
 			headerName: "X-Agent-Token",
 			token:      "dummy-token",
-			wantStatus: http.StatusUnauthorized,
+			wantStatus: http.StatusServiceUnavailable,
 		},
 	}
 

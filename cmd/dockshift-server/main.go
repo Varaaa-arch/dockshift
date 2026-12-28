@@ -11,7 +11,10 @@ import (
 	"syscall"
 	"time"
 
+	"dockshift/internal/repository"
 	"dockshift/internal/router"
+	"dockshift/internal/security"
+	"dockshift/internal/service"
 	"dockshift/internal/storage"
 	"dockshift/migrations"
 )
@@ -45,9 +48,47 @@ func run() error {
 
 	log.Println("database initialized")
 
+	userRepo := repository.NewUserRepository(db)
+	userService := service.NewUserService(userRepo)
+
+	nodeRepo := repository.NewNodeRepository(db)
+	nodeService := service.NewNodeService(nodeRepo)
+
+	pairingRepo := repository.NewPairingRepository(db)
+	pairingService := service.NewPairingService(pairingRepo)
+
+	tokens := security.NewTokenManager(24 * time.Hour)
+
+	adminEmail := os.Getenv("DOCKSHIFT_ADMIN_EMAIL")
+	adminPassword := os.Getenv("DOCKSHIFT_ADMIN_PASSWORD")
+
+	if adminEmail != "" || adminPassword != "" {
+		if adminEmail == "" || adminPassword == "" {
+			return errors.New(
+				"both DOCKSHIFT_ADMIN_EMAIL and " +
+					"DOCKSHIFT_ADMIN_PASSWORD are required",
+			)
+		}
+
+		if err := userService.SeedAdmin(
+			ctx,
+			adminEmail,
+			adminPassword,
+		); err != nil {
+			return fmt.Errorf("initialize admin: %w", err)
+		}
+
+		log.Println("admin seed completed")
+	}
+
 	server := &http.Server{
-		Addr:              addr,
-		Handler:           router.New(),
+		Addr: addr,
+		Handler: router.NewWithServices(
+			userService,
+			tokens,
+			pairingService,
+			nodeService,
+		),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,

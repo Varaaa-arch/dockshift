@@ -7,6 +7,8 @@ import (
 
 	"dockshift/internal/handler"
 	authmiddleware "dockshift/internal/middleware"
+	"dockshift/internal/security"
+	"dockshift/internal/service"
 	"dockshift/internal/ui"
 
 	"github.com/go-chi/chi/v5"
@@ -14,7 +16,35 @@ import (
 )
 
 func New() http.Handler {
+	return NewWithAuth(
+		nil,
+		security.NewTokenManager(24*time.Hour),
+	)
+}
+
+func NewWithAuth(
+	users *service.UserService,
+	tokens *security.TokenManager,
+) http.Handler {
+	return NewWithServices(
+		users,
+		tokens,
+		nil,
+		nil,
+	)
+}
+
+func NewWithServices(
+	users *service.UserService,
+	tokens *security.TokenManager,
+	pairings *service.PairingService,
+	nodes *service.NodeService,
+) http.Handler {
 	r := chi.NewRouter()
+
+	authHandler := handler.NewAuthHandler(users, tokens)
+	pairingHandler := handler.NewPairingHandler(pairings)
+	heartbeatHandler := handler.NewHeartbeatHandler(nodes)
 
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
@@ -23,32 +53,43 @@ func New() http.Handler {
 	r.Use(middleware.Timeout(60 * time.Second))
 
 	r.Route("/api/v1", func(r chi.Router) {
-
 		r.Get("/health", handler.Health)
 
-		// Public routes
-		r.Post("/auth/login", handler.NotImplemented)
+		r.Post("/auth/login", authHandler.Login)
 
-		// Protected control plane routes
 		r.Group(func(r chi.Router) {
-			r.Use(authmiddleware.RequireBearer)
+			r.Use(authmiddleware.RequireBearer(tokens))
+
+			r.Post(
+				"/nodes/pairing",
+				pairingHandler.Create,
+			)
 
 			r.Get("/projects", handler.NotImplemented)
 			r.Get("/nodes", handler.NotImplemented)
 			r.Get("/deployments", handler.NotImplemented)
 		})
 
-		// Agent routes
 		r.Route("/agent", func(r chi.Router) {
-			r.Use(authmiddleware.RequireAgentToken)
+			r.Post("/pair", pairingHandler.Pair)
 
-			r.Post("/heartbeat", handler.NotImplemented)
+			r.Group(func(r chi.Router) {
+				r.Use(authmiddleware.RequireAgentToken(nodes))
+
+				r.Post(
+					"/heartbeat",
+					heartbeatHandler.Handle,
+				)
+			})
 		})
 	})
 
 	frontend := ui.Handler()
 
-	r.NotFound(func(w http.ResponseWriter, req *http.Request) {
+	r.NotFound(func(
+		w http.ResponseWriter,
+		req *http.Request,
+	) {
 		if req.URL.Path == "/api/v1" ||
 			strings.HasPrefix(req.URL.Path, "/api/v1/") {
 			http.NotFound(w, req)

@@ -363,38 +363,107 @@ func TestMigrationRollback(t *testing.T) {
 	db := setupDatabase(t)
 	ctx := context.Background()
 
+	countTables := func(names ...string) int {
+		t.Helper()
+
+		var count int
+
+		query := `
+			SELECT COUNT(*)
+			FROM sqlite_master
+			WHERE type = 'table'
+			AND name IN (`
+
+		args := make([]any, len(names))
+
+		for i, name := range names {
+			if i > 0 {
+				query += ","
+			}
+
+			query += "?"
+			args[i] = name
+		}
+
+		query += ")"
+
+		if err := db.QueryRowContext(
+			ctx, query, args...,
+		).Scan(&count); err != nil {
+			t.Fatalf("count tables: %v", err)
+		}
+
+		return count
+	}
+
+	baseTables := []string{
+		"users",
+		"nodes",
+		"projects",
+		"env_vars",
+		"deployments",
+	}
+
+	allTables := []string{
+		"users",
+		"nodes",
+		"projects",
+		"env_vars",
+		"deployments",
+		"agent_pairings",
+	}
+
+	// Rollback migration 0002_agent_pairing.
 	if err := storage.MigrateDown(
 		ctx, db, migrations.Files,
 	); err != nil {
-		t.Fatalf("rollback migration: %v", err)
-	}
-
-	var count int
-
-	err := db.QueryRowContext(ctx, `
-		SELECT COUNT(*)
-		FROM sqlite_master
-		WHERE type = 'table'
-		AND name IN (
-			'users',
-			'nodes',
-			'projects',
-			'env_vars',
-			'deployments'
+		t.Fatalf(
+			"rollback pairing migration: %v", err,
 		)
-	`).Scan(&count)
-
-	if err != nil {
-		t.Fatal(err)
 	}
 
-	if count != 0 {
-		t.Errorf("expected 0 tables, got %d", count)
+	if count := countTables("agent_pairings"); count != 0 {
+		t.Errorf(
+			"expected pairing table removed, got %d",
+			count,
+		)
 	}
 
+	if count := countTables(baseTables...); count != 5 {
+		t.Errorf(
+			"expected 5 base tables, got %d",
+			count,
+		)
+	}
+
+	// Rollback migration 0001_init.
+	if err := storage.MigrateDown(
+		ctx, db, migrations.Files,
+	); err != nil {
+		t.Fatalf(
+			"rollback base migration: %v", err,
+		)
+	}
+
+	if count := countTables(allTables...); count != 0 {
+		t.Errorf(
+			"expected 0 tables, got %d", count,
+		)
+	}
+
+	// Terapkan kembali seluruh migration.
 	if err := storage.MigrateUp(
 		ctx, db, migrations.Files,
 	); err != nil {
-		t.Fatalf("reapply migration: %v", err)
+		t.Fatalf(
+			"reapply migration: %v", err,
+		)
+	}
+
+	if count := countTables(allTables...); count != 6 {
+		t.Errorf(
+			"expected 6 tables after reapply, got %d",
+			count,
+		)
 	}
 }

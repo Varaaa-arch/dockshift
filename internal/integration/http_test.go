@@ -28,10 +28,11 @@ func TestHTTPIntegration(t *testing.T) {
 			contentType: "application/json",
 		},
 		{
-			name:   "public login",
-			method: http.MethodPost,
-			path:   "/api/v1/auth/login",
-			status: http.StatusNotImplemented,
+			name:        "public login without configured auth",
+			method:      http.MethodPost,
+			path:        "/api/v1/auth/login",
+			status:      http.StatusServiceUnavailable,
+			contentType: "text/plain",
 		},
 		{
 			name:   "protected route without authentication",

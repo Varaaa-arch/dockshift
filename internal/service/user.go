@@ -2,12 +2,16 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/mail"
 	"strings"
 
 	"dockshift/internal/repository"
+	"dockshift/internal/security"
 )
 
 var (
@@ -15,6 +19,9 @@ var (
 	ErrInvalidPasswordHash = errors.New("password hash is required")
 	ErrInvalidUserRole     = errors.New("user role is required")
 	ErrInvalidUserID       = errors.New("user ID is required")
+	ErrInvalidCredentials  = errors.New("invalid email or password")
+
+	dummyPasswordHash = mustDummyPasswordHash()
 )
 
 type UserService struct {
@@ -96,4 +103,90 @@ func (s *UserService) FindByEmail(
 	}
 
 	return user, nil
+}
+
+func (s *UserService) Authenticate(
+	ctx context.Context,
+	email string,
+	password string,
+) (*repository.User, error) {
+	user, err := s.FindByEmail(ctx, email)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) ||
+			errors.Is(err, ErrInvalidEmail) {
+			_ = security.VerifyPassword(dummyPasswordHash, password)
+			return nil, ErrInvalidCredentials
+		}
+
+		return nil, fmt.Errorf("authenticate user: %w", err)
+	}
+
+	if err := security.VerifyPassword(
+		user.PasswordHash,
+		password,
+	); err != nil {
+		return nil, ErrInvalidCredentials
+	}
+
+	return user, nil
+}
+
+func (s *UserService) SeedAdmin(
+	ctx context.Context,
+	email string,
+	password string,
+) error {
+	email = strings.ToLower(strings.TrimSpace(email))
+
+	if password == "" {
+		return errors.New("admin password is required")
+	}
+
+	user, err := s.FindByEmail(ctx, email)
+
+	if err == nil {
+		if user.Role != "ADMIN" {
+			return errors.New("seed email belongs to a non-admin user")
+		}
+
+		return nil
+	}
+
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("check existing admin: %w", err)
+	}
+
+	hash, err := security.HashPassword(password)
+	if err != nil {
+		return fmt.Errorf("hash admin password: %w", err)
+	}
+
+	idBytes := make([]byte, 16)
+	if _, err := rand.Read(idBytes); err != nil {
+		return fmt.Errorf("generate admin ID: %w", err)
+	}
+
+	admin := repository.User{
+		ID:           hex.EncodeToString(idBytes),
+		Email:        email,
+		PasswordHash: hash,
+		Role:         "ADMIN",
+	}
+
+	if err := s.Create(ctx, admin); err != nil {
+		return fmt.Errorf("seed admin: %w", err)
+	}
+
+	return nil
+}
+
+func mustDummyPasswordHash() string {
+	hash, err := security.HashPassword(
+		"dockshift-dummy-password",
+	)
+	if err != nil {
+		panic(err)
+	}
+
+	return hash
 }
