@@ -22,6 +22,15 @@ import (
 func setupAuthServer(t *testing.T) (*httptest.Server, *security.TokenManager) {
 	t.Helper()
 
+	return setupAuthServerWithTokenTTL(t, 24*time.Hour)
+}
+
+func setupAuthServerWithTokenTTL(
+	t *testing.T,
+	ttl time.Duration,
+) (*httptest.Server, *security.TokenManager) {
+	t.Helper()
+
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "dockshift.db")
 
@@ -49,7 +58,7 @@ func setupAuthServer(t *testing.T) (*httptest.Server, *security.TokenManager) {
 		t.Fatal(err)
 	}
 
-	tokens := security.NewTokenManager(24 * time.Hour)
+	tokens := security.NewTokenManager(ttl)
 
 	server := httptest.NewServer(
 		router.NewWithAuth(userService, tokens),
@@ -252,5 +261,39 @@ func TestAuthProtectedEndpoint(t *testing.T) {
 				)
 			}
 		})
+	}
+}
+
+func TestAuthRejectsExpiredSessionToken(t *testing.T) {
+	server, tokens := setupAuthServerWithTokenTTL(t, 0)
+
+	token, err := tokens.Issue("user-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req, err := http.NewRequest(
+		http.MethodGet,
+		server.URL+"/api/v1/projects",
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf(
+			"expected status %d, got %d",
+			http.StatusUnauthorized,
+			resp.StatusCode,
+		)
 	}
 }

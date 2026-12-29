@@ -3,6 +3,8 @@ package main
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -57,6 +59,45 @@ func TestValidateEncryptionKey(t *testing.T) {
 				t.Fatalf(
 					"expected error=%v, got %v",
 					tt.wantErr,
+					err,
+				)
+			}
+		})
+	}
+}
+
+func TestRunRejectsMissingOrInvalidEncryptionKey(t *testing.T) {
+	tests := []struct {
+		name string
+		key  string
+	}{
+		{
+			name: "missing key",
+			key:  "",
+		},
+		{
+			name: "invalid key",
+			key:  "invalid-key!",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("DOCKSHIFT_ENCRYPTION_KEY", tt.key)
+
+			dbPath := filepath.Join(
+				t.TempDir(),
+				"dockshift.db",
+			)
+			t.Setenv("DOCKSHIFT_DB_PATH", dbPath)
+
+			if err := run(); err == nil {
+				t.Fatal("expected startup error")
+			}
+
+			if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+				t.Fatalf(
+					"database must not be opened on invalid key: %v",
 					err,
 				)
 			}

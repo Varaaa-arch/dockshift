@@ -1,6 +1,8 @@
 package security
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"testing"
 	"time"
@@ -46,6 +48,49 @@ func TestRejectExpiredToken(t *testing.T) {
 
 	if !errors.Is(err, ErrInvalidToken) {
 		t.Fatalf("expected expired token error, got %v", err)
+	}
+}
+
+func TestSessionTokensStoredHashed(t *testing.T) {
+	manager := NewTokenManager(time.Hour)
+
+	token, err := manager.Issue("user-123")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hash := sha256.Sum256([]byte(token))
+
+	manager.mu.RLock()
+	defer manager.mu.RUnlock()
+
+	if len(manager.sessions) != 1 {
+		t.Fatalf("expected 1 session, got %d", len(manager.sessions))
+	}
+
+	session, ok := manager.sessions[hash]
+	if !ok {
+		t.Fatal("session map is not keyed by SHA-256 hash of token")
+	}
+
+	if session.UserID != "user-123" {
+		t.Fatalf("unexpected user ID: %s", session.UserID)
+	}
+
+	rawToken, err := hex.DecodeString(token)
+	if err != nil || len(rawToken) != 32 {
+		t.Fatalf("unexpected token format: %v", err)
+	}
+
+	var rawKey [32]byte
+	copy(rawKey[:], rawToken)
+
+	if rawKey == hash {
+		t.Fatal("raw token bytes match stored session key")
+	}
+
+	if _, ok := manager.sessions[rawKey]; ok {
+		t.Fatal("session map uses raw token as key")
 	}
 }
 
