@@ -231,6 +231,78 @@ func TestPairingIntegration(t *testing.T) {
 			}
 		})
 
+		t.Run("user token cannot authenticate as agent", func(t *testing.T) {
+			cases := []struct {
+				name   string
+				header string
+				value  string
+			}{
+				{
+					name:   "as agent token header",
+					header: "X-Agent-Token",
+					value:  accessToken,
+				},
+				{
+					name:   "as bearer header",
+					header: "Authorization",
+					value:  "Bearer " + accessToken,
+				},
+			}
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					got := post(
+						"/api/v1/agent/heartbeat",
+						nil,
+						tc.header,
+						tc.value,
+					)
+
+					assertStatus(
+						got.status,
+						http.StatusUnauthorized,
+					)
+				})
+			}
+		})
+
+		t.Run("agent token cannot authenticate as user", func(t *testing.T) {
+			cases := []struct {
+				name   string
+				header string
+				value  string
+			}{
+				{
+					name:   "as bearer header",
+					header: "Authorization",
+					value:  "Bearer " + agentToken,
+				},
+				{
+					name:   "as agent token header",
+					header: "X-Agent-Token",
+					value:  agentToken,
+				},
+			}
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					got := post(
+						"/api/v1/nodes/pairing",
+						map[string]string{
+							"node_name": "unauthorized-node",
+						},
+						tc.header,
+						tc.value,
+					)
+
+					assertStatus(
+						got.status,
+						http.StatusUnauthorized,
+					)
+				})
+			}
+		})
+
 		t.Run("pairing code cannot be reused", func(t *testing.T) {
 			got := post(
 				"/api/v1/agent/pair",

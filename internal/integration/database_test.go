@@ -2,9 +2,12 @@ package integration_test
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/base64"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"dockshift/internal/repository"
@@ -198,6 +201,7 @@ func TestEnvVarIntegration(t *testing.T) {
 	nodeRepo := repository.NewNodeRepository(db)
 	projectRepo := repository.NewProjectRepository(db)
 	envRepo := repository.NewEnvVarRepository(db)
+	// Test-only dummy AES-256 key (32 zero bytes); never use outside tests.
 	encryptor, err := security.NewEncryptor(
 		"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
 	)
@@ -282,6 +286,73 @@ func TestEnvVarIntegration(t *testing.T) {
 
 	if stored.ValueEncrypted != got.ValueEncrypted {
 		t.Fatal("repository ciphertext mismatch")
+	}
+
+	var rawCiphertext string
+	err = db.QueryRowContext(ctx, `
+		SELECT value_encrypted
+		FROM env_vars
+		WHERE id = ?
+	`, env.ID).Scan(&rawCiphertext)
+	if err != nil {
+		t.Fatalf("read raw env var value: %v", err)
+	}
+
+	if !strings.HasPrefix(rawCiphertext, "v1:") {
+		t.Fatalf("unexpected encryption version prefix: %q", rawCiphertext)
+	}
+
+	if strings.Contains(rawCiphertext, plaintext) {
+		t.Fatal("raw SQLite value contains plaintext secret")
+	}
+
+	if rawCiphertext != got.ValueEncrypted {
+		t.Fatal("raw SQLite value differs from service ciphertext")
+	}
+
+	decryptedRaw, err := encryptor.Decrypt(rawCiphertext)
+	if err != nil {
+		t.Fatalf("decrypt raw SQLite value: %v", err)
+	}
+
+	if decryptedRaw != plaintext {
+		t.Fatal("raw SQLite ciphertext decrypts to wrong value")
+	}
+
+	wrongKey := make([]byte, 32)
+	if _, err := rand.Read(wrongKey); err != nil {
+		t.Fatal(err)
+	}
+
+	wrongEncryptor, err := security.NewEncryptor(
+		base64.StdEncoding.EncodeToString(wrongKey),
+	)
+	if err != nil {
+		t.Fatalf("create wrong encryptor: %v", err)
+	}
+
+	if _, err := wrongEncryptor.Decrypt(rawCiphertext); !errors.Is(
+		err,
+		security.ErrInvalidCiphertext,
+	) {
+		t.Fatalf("expected wrong key rejection, got %v", err)
+	}
+
+	tamperedData, err := base64.StdEncoding.DecodeString(
+		strings.TrimPrefix(rawCiphertext, "v1:"),
+	)
+	if err != nil {
+		t.Fatalf("decode ciphertext: %v", err)
+	}
+
+	tamperedData[len(tamperedData)-1] ^= 0x01
+	tampered := "v1:" + base64.StdEncoding.EncodeToString(tamperedData)
+
+	if _, err := encryptor.Decrypt(tampered); !errors.Is(
+		err,
+		security.ErrInvalidCiphertext,
+	) {
+		t.Fatalf("expected tampered ciphertext rejection, got %v", err)
 	}
 
 	env.ID = "env-2"
