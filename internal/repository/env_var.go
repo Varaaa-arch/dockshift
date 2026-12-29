@@ -10,7 +10,6 @@ type EnvVar struct {
 	ProjectID      string
 	KeyName        string
 	ValueEncrypted string
-	Nonce          string
 	IsSecret       bool
 }
 
@@ -32,16 +31,14 @@ func (r *EnvVarRepository) Create(
 			project_id,
 			key_name,
 			value_encrypted,
-			nonce,
 			is_secret
 		)
-		VALUES (?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?)
 	`,
 		envVar.ID,
 		envVar.ProjectID,
 		envVar.KeyName,
 		envVar.ValueEncrypted,
-		envVar.Nonce,
 		envVar.IsSecret,
 	)
 
@@ -58,7 +55,6 @@ func (r *EnvVarRepository) FindByID(
 			project_id,
 			key_name,
 			value_encrypted,
-			nonce,
 			is_secret
 		FROM env_vars
 		WHERE id = ?
@@ -78,7 +74,6 @@ func (r *EnvVarRepository) FindByProjectAndKey(
 			project_id,
 			key_name,
 			value_encrypted,
-			nonce,
 			is_secret
 		FROM env_vars
 		WHERE project_id = ?
@@ -98,7 +93,6 @@ func (r *EnvVarRepository) ListByProjectID(
 			project_id,
 			key_name,
 			value_encrypted,
-			nonce,
 			is_secret
 		FROM env_vars
 		WHERE project_id = ?
@@ -161,7 +155,6 @@ func scanEnvVar(row interface {
 		&envVar.ProjectID,
 		&envVar.KeyName,
 		&envVar.ValueEncrypted,
-		&envVar.Nonce,
 		&envVar.IsSecret,
 	)
 	if err != nil {

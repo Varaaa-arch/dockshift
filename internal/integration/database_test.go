@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"dockshift/internal/repository"
+	"dockshift/internal/security"
 	"dockshift/internal/service"
 	"dockshift/internal/storage"
 	"dockshift/migrations"
@@ -197,7 +198,14 @@ func TestEnvVarIntegration(t *testing.T) {
 	nodeRepo := repository.NewNodeRepository(db)
 	projectRepo := repository.NewProjectRepository(db)
 	envRepo := repository.NewEnvVarRepository(db)
-	envSvc := service.NewEnvVarService(envRepo)
+	encryptor, err := security.NewEncryptor(
+		"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	envSvc := service.NewEnvVarService(envRepo, encryptor)
 
 	if err := nodeRepo.Create(ctx, repository.Node{
 		ID:             "node-1",
@@ -223,15 +231,15 @@ func TestEnvVarIntegration(t *testing.T) {
 	}
 
 	env := repository.EnvVar{
-		ID:             "env-1",
-		ProjectID:      "project-1",
-		KeyName:        "DATABASE_PASSWORD",
-		ValueEncrypted: "encrypted-value",
-		Nonce:          "test-nonce",
-		IsSecret:       true,
+		ID:        "env-1",
+		ProjectID: "project-1",
+		KeyName:   "DATABASE_PASSWORD",
+		IsSecret:  true,
 	}
 
-	if err := envSvc.Create(ctx, env); err != nil {
+	plaintext := "super-secret-password"
+
+	if err := envSvc.Create(ctx, env, plaintext); err != nil {
 		t.Fatalf("create env: %v", err)
 	}
 
@@ -246,13 +254,39 @@ func TestEnvVarIntegration(t *testing.T) {
 		t.Error("expected is_secret = true")
 	}
 
-	if got.ValueEncrypted != env.ValueEncrypted {
-		t.Error("encrypted value mismatch")
+	if got.ValueEncrypted == plaintext {
+		t.Fatal("plaintext stored in database")
+	}
+
+	if got.ValueEncrypted == "" {
+		t.Fatal("encrypted value is empty")
+	}
+
+	decrypted, err := encryptor.Decrypt(got.ValueEncrypted)
+	if err != nil {
+		t.Fatalf("decrypt value: %v", err)
+	}
+
+	if decrypted != plaintext {
+		t.Fatal("decrypted value mismatch")
+	}
+
+	stored, err := envRepo.FindByID(ctx, "env-1")
+	if err != nil {
+		t.Fatalf("read stored env: %v", err)
+	}
+
+	if stored.ValueEncrypted == plaintext {
+		t.Fatal("database contains plaintext")
+	}
+
+	if stored.ValueEncrypted != got.ValueEncrypted {
+		t.Fatal("repository ciphertext mismatch")
 	}
 
 	env.ID = "env-2"
 
-	if err := envSvc.Create(ctx, env); err == nil {
+	if err := envSvc.Create(ctx, env, plaintext); err == nil {
 		t.Error("expected duplicate env key error")
 	}
 
@@ -411,6 +445,40 @@ func TestMigrationRollback(t *testing.T) {
 		"env_vars",
 		"deployments",
 		"agent_pairings",
+	}
+
+	// Rollback migration 0003_env_var_encryption.
+	if err := storage.MigrateDown(
+		ctx, db, migrations.Files,
+	); err != nil {
+		t.Fatalf(
+			"rollback env var encryption migration: %v", err,
+		)
+	}
+
+	if count := countTables(allTables...); count != 6 {
+		t.Errorf(
+			"expected 6 tables after rolling back 0003, got %d",
+			count,
+		)
+	}
+
+	var nonceColumn int
+
+	err := db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM pragma_table_info('env_vars')
+		WHERE name = 'nonce'
+	`).Scan(&nonceColumn)
+	if err != nil {
+		t.Fatalf("check nonce column: %v", err)
+	}
+
+	if nonceColumn != 1 {
+		t.Errorf(
+			"expected nonce column restored, got %d",
+			nonceColumn,
+		)
 	}
 
 	// Rollback migration 0002_agent_pairing.

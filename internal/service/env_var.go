@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"dockshift/internal/repository"
+	"dockshift/internal/security"
 )
 
 var (
@@ -17,31 +18,30 @@ var (
 	ErrInvalidEnvVarKey = errors.New(
 		"invalid environment variable key",
 	)
-	ErrInvalidEncryptedValue = errors.New(
-		"encrypted value is required",
-	)
-	ErrInvalidNonce = errors.New(
-		"nonce is required",
-	)
-
 	envVarKeyPattern = regexp.MustCompile(
 		`^[A-Za-z_][A-Za-z0-9_]*$`,
 	)
 )
 
 type EnvVarService struct {
-	envVars *repository.EnvVarRepository
+	envVars   *repository.EnvVarRepository
+	encryptor *security.Encryptor
 }
 
 func NewEnvVarService(
 	envVars *repository.EnvVarRepository,
+	encryptor *security.Encryptor,
 ) *EnvVarService {
-	return &EnvVarService{envVars: envVars}
+	return &EnvVarService{
+		envVars:   envVars,
+		encryptor: encryptor,
+	}
 }
 
 func (s *EnvVarService) Create(
 	ctx context.Context,
 	envVar repository.EnvVar,
+	plaintext string,
 ) error {
 	envVar.ID = strings.TrimSpace(envVar.ID)
 	envVar.ProjectID = strings.TrimSpace(envVar.ProjectID)
@@ -59,13 +59,14 @@ func (s *EnvVarService) Create(
 		return ErrInvalidEnvVarKey
 	}
 
-	if envVar.ValueEncrypted == "" {
-		return ErrInvalidEncryptedValue
+	encrypted, err := s.encryptor.Encrypt(plaintext)
+	if err != nil {
+		return fmt.Errorf(
+			"encrypt environment variable: %w", err,
+		)
 	}
 
-	if envVar.Nonce == "" {
-		return ErrInvalidNonce
-	}
+	envVar.ValueEncrypted = encrypted
 
 	if err := s.envVars.Create(ctx, envVar); err != nil {
 		return fmt.Errorf("create environment variable: %w", err)
