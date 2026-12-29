@@ -44,10 +44,10 @@ func TestERDConstraints(t *testing.T) {
 
 		`INSERT INTO env_vars (
 			id, project_id, key_name,
-			value_encrypted, nonce, is_secret
+			value_encrypted, is_secret
 		 ) VALUES (
 			'e1', 'p1', 'DATABASE_URL',
-			'ciphertext', 'nonce', 1
+			'ciphertext', 1
 		 )`,
 
 		`INSERT INTO deployments (
@@ -107,14 +107,14 @@ func TestERDConstraints(t *testing.T) {
 		{
 			name: "duplicate environment key",
 			query: `INSERT INTO env_vars
-				(id, project_id, key_name, value_encrypted, nonce)
-				VALUES ('e2', 'p1', 'DATABASE_URL', 'data', 'nonce')`,
+				(id, project_id, key_name, value_encrypted)
+				VALUES ('e2', 'p1', 'DATABASE_URL', 'data')`,
 		},
 		{
 			name: "invalid boolean",
 			query: `INSERT INTO env_vars
-				(id, project_id, key_name, value_encrypted, nonce, is_secret)
-				VALUES ('e3', 'p1', 'PORT', 'data', 'nonce', 2)`,
+				(id, project_id, key_name, value_encrypted, is_secret)
+				VALUES ('e3', 'p1', 'PORT', 'data', 2)`,
 		},
 		{
 			name: "duplicate idempotency key",

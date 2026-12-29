@@ -33,6 +33,10 @@ func run() error {
 	)
 	defer stop()
 
+	if err := validateEncryptionKey(); err != nil {
+		return err
+	}
+
 	addr := getEnv("DOCKSHIFT_ADDR", ":8080")
 	dbPath := getEnv("DOCKSHIFT_DB_PATH", "dockshift.db")
 
@@ -134,4 +138,23 @@ func getEnv(key, fallback string) string {
 	}
 
 	return value
+}
+
+func validateEncryptionKey() error {
+	key := os.Getenv("DOCKSHIFT_ENCRYPTION_KEY")
+
+	if key == "" {
+		return errors.New(
+			"DOCKSHIFT_ENCRYPTION_KEY is required",
+		)
+	}
+
+	if _, err := security.NewEncryptor(key); err != nil {
+		return fmt.Errorf(
+			"invalid DOCKSHIFT_ENCRYPTION_KEY: %w",
+			err,
+		)
+	}
+
+	return nil
 }
