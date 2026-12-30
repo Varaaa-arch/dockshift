@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"dockshift/internal/deployment"
 	"dockshift/internal/repository"
 )
 
@@ -18,9 +19,6 @@ var (
 	)
 	ErrInvalidDeploymentState = errors.New(
 		"deployment state is required",
-	)
-	ErrInvalidIdempotencyKey = errors.New(
-		"idempotency key is required",
 	)
 )
 
@@ -38,43 +36,56 @@ func NewDeploymentService(
 
 func (s *DeploymentService) Create(
 	ctx context.Context,
-	deployment repository.Deployment,
+	record repository.Deployment,
 ) error {
-	deployment.ID = strings.TrimSpace(deployment.ID)
-	deployment.ProjectID = strings.TrimSpace(
-		deployment.ProjectID,
+	record.ID = strings.TrimSpace(record.ID)
+	record.ProjectID = strings.TrimSpace(
+		record.ProjectID,
 	)
-	deployment.ImageTag = strings.TrimSpace(
-		deployment.ImageTag,
+	record.ImageTag = strings.TrimSpace(
+		record.ImageTag,
 	)
-	deployment.State = strings.TrimSpace(
-		deployment.State,
+	record.Kind = deployment.Kind(
+		strings.TrimSpace(string(record.Kind)),
 	)
-	deployment.IdempotencyKey = strings.TrimSpace(
-		deployment.IdempotencyKey,
+	record.State = deployment.State(
+		strings.TrimSpace(string(record.State)),
 	)
 
-	if deployment.ID == "" {
+	if record.ID == "" {
 		return ErrInvalidDeploymentID
 	}
 
-	if deployment.ProjectID == "" {
+	if record.ProjectID == "" {
 		return ErrInvalidProjectID
 	}
 
-	if deployment.ImageTag == "" {
+	if record.ImageTag == "" {
 		return ErrInvalidImageTag
 	}
 
-	if deployment.State == "" {
+	if record.Kind == "" {
+		record.Kind = deployment.KindDeploy
+	}
+
+	kind, err := deployment.ParseKind(string(record.Kind))
+	if err != nil {
+		return fmt.Errorf("invalid deployment kind: %w", err)
+	}
+
+	if record.State == "" {
 		return ErrInvalidDeploymentState
 	}
 
-	if deployment.IdempotencyKey == "" {
-		return ErrInvalidIdempotencyKey
+	state, err := deployment.ParseState(string(record.State))
+	if err != nil {
+		return fmt.Errorf("invalid deployment state: %w", err)
 	}
 
-	if err := s.deployments.Create(ctx, deployment); err != nil {
+	record.Kind = kind
+	record.State = state
+
+	if err := s.deployments.Create(ctx, record); err != nil {
 		return fmt.Errorf("create deployment: %w", err)
 	}
 
@@ -91,36 +102,12 @@ func (s *DeploymentService) FindByID(
 		return nil, ErrInvalidDeploymentID
 	}
 
-	deployment, err := s.deployments.FindByID(ctx, id)
+	record, err := s.deployments.FindByID(ctx, id)
 	if err != nil {
 		return nil, fmt.Errorf("find deployment: %w", err)
 	}
 
-	return deployment, nil
-}
-
-func (s *DeploymentService) FindByIdempotencyKey(
-	ctx context.Context,
-	key string,
-) (*repository.Deployment, error) {
-	key = strings.TrimSpace(key)
-
-	if key == "" {
-		return nil, ErrInvalidIdempotencyKey
-	}
-
-	deployment, err := s.deployments.FindByIdempotencyKey(
-		ctx,
-		key,
-	)
-	if err != nil {
-		return nil, fmt.Errorf(
-			"find deployment by idempotency key: %w",
-			err,
-		)
-	}
-
-	return deployment, nil
+	return record, nil
 }
 
 func (s *DeploymentService) ListByProjectID(
@@ -142,4 +129,82 @@ func (s *DeploymentService) ListByProjectID(
 	}
 
 	return deployments, nil
+}
+
+func (s *DeploymentService) FindActiveByProjectID(
+	ctx context.Context,
+	projectID string,
+) (*repository.Deployment, error) {
+	projectID = strings.TrimSpace(projectID)
+
+	if projectID == "" {
+		return nil, ErrInvalidProjectID
+	}
+
+	record, err := s.deployments.FindActiveByProjectID(
+		ctx,
+		projectID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("find active deployment: %w", err)
+	}
+
+	return record, nil
+}
+
+func (s *DeploymentService) UpdateState(
+	ctx context.Context,
+	id string,
+	next deployment.State,
+	source deployment.Source,
+	expectedVersion uint64,
+) (*repository.Deployment, deployment.TransitionResult, error) {
+	id = strings.TrimSpace(id)
+
+	if id == "" {
+		return nil, deployment.TransitionResult{}, ErrInvalidDeploymentID
+	}
+
+	record, result, err := s.deployments.UpdateState(
+		ctx,
+		id,
+		next,
+		source,
+		expectedVersion,
+	)
+	if err != nil {
+		return nil, deployment.TransitionResult{}, fmt.Errorf(
+			"update deployment state: %w",
+			err,
+		)
+	}
+
+	return record, result, nil
+}
+
+func (s *DeploymentService) SetActiveDeployment(
+	ctx context.Context,
+	projectID string,
+	deploymentID string,
+) error {
+	projectID = strings.TrimSpace(projectID)
+	deploymentID = strings.TrimSpace(deploymentID)
+
+	if projectID == "" {
+		return ErrInvalidProjectID
+	}
+
+	if deploymentID == "" {
+		return ErrInvalidDeploymentID
+	}
+
+	if err := s.deployments.SetActiveDeployment(
+		ctx,
+		projectID,
+		deploymentID,
+	); err != nil {
+		return fmt.Errorf("set active deployment: %w", err)
+	}
+
+	return nil
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"dockshift/internal/deployment"
 	"dockshift/internal/repository"
 	"dockshift/internal/security"
 	"dockshift/internal/service"
@@ -404,11 +405,11 @@ func TestDeploymentIntegration(t *testing.T) {
 	}
 
 	first := repository.Deployment{
-		ID:             "deploy-1",
-		ProjectID:      "project-1",
-		ImageTag:       "v1.0.0",
-		State:          "pending",
-		IdempotencyKey: "request-1",
+		ID:        "deploy-1",
+		ProjectID: "project-1",
+		ImageTag:  "v1.0.0",
+		Kind:      deployment.KindDeploy,
+		State:     deployment.StateActive,
 	}
 
 	if err := deploySvc.Create(ctx, first); err != nil {
@@ -419,31 +420,37 @@ func TestDeploymentIntegration(t *testing.T) {
 		ID:        "deploy-2",
 		ProjectID: "project-1",
 		ImageTag:  "v1.1.0",
-		State:     "pending",
-		PreviousDeploymentID: sql.NullString{
+		Kind:      deployment.KindDeploy,
+		State:     deployment.StateQueued,
+		ReplacesDeploymentID: sql.NullString{
 			String: "deploy-1",
 			Valid:  true,
 		},
-		IdempotencyKey: "request-2",
 	}
 
 	if err := deploySvc.Create(ctx, second); err != nil {
 		t.Fatalf("create second deployment: %v", err)
 	}
 
-	got, err := deploySvc.FindByIdempotencyKey(
-		ctx, "request-2",
-	)
+	got, err := deploySvc.FindByID(ctx, "deploy-2")
 	if err != nil {
 		t.Fatalf("find deployment: %v", err)
 	}
 
-	if !got.PreviousDeploymentID.Valid {
-		t.Error("previous deployment ID is NULL")
+	if !got.ReplacesDeploymentID.Valid {
+		t.Error("replaces deployment ID is NULL")
 	}
 
-	if got.PreviousDeploymentID.String != "deploy-1" {
-		t.Error("previous deployment ID mismatch")
+	if got.ReplacesDeploymentID.String != "deploy-1" {
+		t.Error("replaces deployment ID mismatch")
+	}
+
+	if got.Kind != deployment.KindDeploy {
+		t.Errorf("unexpected deployment kind: %q", got.Kind)
+	}
+
+	if got.State != deployment.StateQueued {
+		t.Errorf("unexpected deployment state: %q", got.State)
 	}
 
 	deployments, err := deploySvc.ListByProjectID(
@@ -457,10 +464,10 @@ func TestDeploymentIntegration(t *testing.T) {
 		t.Errorf("expected 2 deployments, got %d", len(deployments))
 	}
 
-	second.ID = "deploy-3"
+	second.ID = "deploy-1"
 
 	if err := deploySvc.Create(ctx, second); err == nil {
-		t.Error("expected unique constraint error")
+		t.Error("expected duplicate primary key error")
 	}
 }
 
@@ -518,6 +525,56 @@ func TestMigrationRollback(t *testing.T) {
 		"agent_pairings",
 	}
 
+	// Rollback migration 0004_deployment_lifecycle.
+	if err := storage.MigrateDown(
+		ctx, db, migrations.Files,
+	); err != nil {
+		t.Fatalf(
+			"rollback deployment lifecycle migration: %v", err,
+		)
+	}
+
+	if count := countTables(allTables...); count != 6 {
+		t.Errorf(
+			"expected 6 tables after rolling back 0004, got %d",
+			count,
+		)
+	}
+
+	var legacyColumn int
+
+	err := db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM pragma_table_info('deployments')
+		WHERE name = 'previous_deployment_id'
+	`).Scan(&legacyColumn)
+	if err != nil {
+		t.Fatalf("check legacy deployment column: %v", err)
+	}
+
+	if legacyColumn != 1 {
+		t.Errorf(
+			"expected previous_deployment_id restored, got %d",
+			legacyColumn,
+		)
+	}
+
+	err = db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM pragma_table_info('projects')
+		WHERE name = 'active_deployment_id'
+	`).Scan(&legacyColumn)
+	if err != nil {
+		t.Fatalf("check project active column: %v", err)
+	}
+
+	if legacyColumn != 0 {
+		t.Errorf(
+			"expected active_deployment_id removed, got %d",
+			legacyColumn,
+		)
+	}
+
 	// Rollback migration 0003_env_var_encryption.
 	if err := storage.MigrateDown(
 		ctx, db, migrations.Files,
@@ -536,7 +593,7 @@ func TestMigrationRollback(t *testing.T) {
 
 	var nonceColumn int
 
-	err := db.QueryRowContext(ctx, `
+	err = db.QueryRowContext(ctx, `
 		SELECT COUNT(*)
 		FROM pragma_table_info('env_vars')
 		WHERE name = 'nonce'
@@ -603,6 +660,22 @@ func TestMigrationRollback(t *testing.T) {
 		t.Errorf(
 			"expected 6 tables after reapply, got %d",
 			count,
+		)
+	}
+
+	err = db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM pragma_table_info('deployments')
+		WHERE name = 'state_version'
+	`).Scan(&legacyColumn)
+	if err != nil {
+		t.Fatalf("check re-applied deployment column: %v", err)
+	}
+
+	if legacyColumn != 1 {
+		t.Errorf(
+			"expected state_version restored, got %d",
+			legacyColumn,
 		)
 	}
 }
