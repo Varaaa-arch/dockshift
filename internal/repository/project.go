@@ -16,14 +16,21 @@ type Project struct {
 	HealthcheckPath       string
 	HealthcheckTimeoutSec int
 	CreatedAt             string
+	ActiveDeploymentID    sql.NullString
 }
 
 type ProjectRepository struct {
-	db *sql.DB
+	db DBTX
 }
 
 func NewProjectRepository(db *sql.DB) *ProjectRepository {
 	return &ProjectRepository{db: db}
+}
+
+// WithTx returns a repository bound to the supplied transaction so
+// callers can combine project persistence with other repositories.
+func (r *ProjectRepository) WithTx(tx *sql.Tx) *ProjectRepository {
+	return &ProjectRepository{db: tx}
 }
 
 func (r *ProjectRepository) Create(
@@ -73,7 +80,8 @@ func (r *ProjectRepository) FindByID(
 			domain,
 			healthcheck_path,
 			healthcheck_timeout_sec,
-			created_at
+			created_at,
+			active_deployment_id
 		FROM projects
 		WHERE id = ?
 	`, id)
@@ -96,7 +104,8 @@ func (r *ProjectRepository) FindByName(
 			domain,
 			healthcheck_path,
 			healthcheck_timeout_sec,
-			created_at
+			created_at,
+			active_deployment_id
 		FROM projects
 		WHERE name = ?
 	`, name)
@@ -119,7 +128,8 @@ func (r *ProjectRepository) ListByNodeID(
 			domain,
 			healthcheck_path,
 			healthcheck_timeout_sec,
-			created_at
+			created_at,
+			active_deployment_id
 		FROM projects
 		WHERE node_id = ?
 		ORDER BY created_at DESC, id DESC
@@ -163,6 +173,7 @@ func scanProject(row interface {
 		&project.HealthcheckPath,
 		&project.HealthcheckTimeoutSec,
 		&project.CreatedAt,
+		&project.ActiveDeploymentID,
 	)
 	if err != nil {
 		return nil, err

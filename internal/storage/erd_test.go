@@ -51,18 +51,30 @@ func TestERDConstraints(t *testing.T) {
 		 )`,
 
 		`INSERT INTO deployments (
-			id, project_id, image_tag, state, idempotency_key
+			id, project_id, image_tag, kind, state
 		 ) VALUES (
-			'd1', 'p1', 'v1.0.0', 'success', 'request-001'
+			'd1', 'p1', 'v1.0.0', 'deploy', 'active'
 		 )`,
 
 		`INSERT INTO deployments (
-			id, project_id, image_tag, state,
-			previous_deployment_id, idempotency_key
+			id, project_id, image_tag, kind, state,
+			replaces_deployment_id
 		 ) VALUES (
-			'd2', 'p1', 'v1.0.1', 'success',
-			'd1', 'request-002'
+			'd2', 'p1', 'v1.0.1', 'deploy', 'active',
+			'd1'
 		 )`,
+
+		`INSERT INTO deployments (
+			id, project_id, image_tag, kind, state,
+			replaces_deployment_id, rollback_target_deployment_id
+		 ) VALUES (
+			'd3', 'p1', 'v1.0.0', 'rollback', 'queued',
+			'd2', 'd1'
+		 )`,
+
+		`UPDATE projects
+		 SET active_deployment_id = 'd1'
+		 WHERE id = 'p1'`,
 	}
 
 	for _, statement := range statements {
@@ -117,20 +129,85 @@ func TestERDConstraints(t *testing.T) {
 				VALUES ('e3', 'p1', 'PORT', 'data', 2)`,
 		},
 		{
-			name: "duplicate idempotency key",
+			name: "invalid deployment state",
 			query: `INSERT INTO deployments
-				(id, project_id, image_tag, state, idempotency_key)
-				VALUES ('d3', 'p1', 'v2', 'pending', 'request-001')`,
+				(id, project_id, image_tag, kind, state)
+				VALUES ('d4', 'p1', 'v2', 'deploy', 'pending')`,
 		},
 		{
-			name: "unknown previous deployment",
+			name: "invalid deployment kind",
+			query: `INSERT INTO deployments
+				(id, project_id, image_tag, kind, state)
+				VALUES ('d4', 'p1', 'v2', 'release', 'failed')`,
+		},
+		{
+			name: "negative state version",
+			query: `INSERT INTO deployments
+				(id, project_id, image_tag, kind, state, state_version)
+				VALUES ('d4', 'p1', 'v2', 'deploy', 'failed', -1)`,
+		},
+		{
+			name: "rollback without target",
+			query: `INSERT INTO deployments
+				(id, project_id, image_tag, kind, state)
+				VALUES ('d4', 'p1', 'v2', 'rollback', 'failed')`,
+		},
+		{
+			name: "deploy with rollback target",
+			query: `INSERT INTO deployments
+				(id, project_id, image_tag, kind, state,
+				 rollback_target_deployment_id)
+				VALUES ('d4', 'p1', 'v2', 'deploy', 'failed', 'd1')`,
+		},
+		{
+			name: "self replaces reference",
+			query: `INSERT INTO deployments
+				(id, project_id, image_tag, kind, state,
+				 replaces_deployment_id)
+				VALUES ('d4', 'p1', 'v2', 'deploy', 'failed', 'd4')`,
+		},
+		{
+			name: "self rollback target",
+			query: `INSERT INTO deployments
+				(id, project_id, image_tag, kind, state,
+				 rollback_target_deployment_id)
+				VALUES ('d4', 'p1', 'v2', 'rollback', 'failed', 'd4')`,
+		},
+		{
+			name: "unknown replaces deployment",
 			query: `INSERT INTO deployments (
-				id, project_id, image_tag, state,
-				previous_deployment_id, idempotency_key
+				id, project_id, image_tag, kind, state,
+				replaces_deployment_id
 			) VALUES (
-				'd4', 'p1', 'v2', 'pending',
-				'unknown', 'request-004'
+				'd4', 'p1', 'v2', 'deploy', 'failed',
+				'unknown'
 			)`,
+		},
+		{
+			name: "unknown rollback target deployment",
+			query: `INSERT INTO deployments (
+				id, project_id, image_tag, kind, state,
+				rollback_target_deployment_id
+			) VALUES (
+				'd4', 'p1', 'v2', 'rollback', 'failed',
+				'unknown'
+			)`,
+		},
+		{
+			name: "second in-progress deployment for project",
+			query: `INSERT INTO deployments
+				(id, project_id, image_tag, kind, state)
+				VALUES ('d4', 'p1', 'v2', 'deploy', 'pulling')`,
+		},
+		{
+			name: "unknown active deployment pointer",
+			query: `UPDATE projects
+				SET active_deployment_id = 'unknown'
+				WHERE id = 'p1'`,
+		},
+		{
+			name:  "delete deployment referenced by another deployment",
+			query: `DELETE FROM deployments WHERE id = 'd1'`,
 		},
 		{
 			name:  "delete node with existing project",
