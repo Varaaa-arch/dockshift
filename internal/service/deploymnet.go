@@ -24,6 +24,8 @@ var (
 
 type DeploymentService struct {
 	deployments *repository.DeploymentRepository
+	projects    *repository.ProjectRepository
+	requests    *repository.DeploymentRequestRepository
 }
 
 func NewDeploymentService(

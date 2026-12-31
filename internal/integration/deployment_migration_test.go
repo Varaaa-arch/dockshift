@@ -900,6 +900,14 @@ func TestDeploymentLifecycleMigrationDownFromPopulatedDatabase(t *testing.T) {
 		db,
 		migrations.Files,
 	); err != nil {
+		t.Fatalf("migrate down 0005: %v", err)
+	}
+
+	if err := storage.MigrateDown(
+		ctx,
+		db,
+		migrations.Files,
+	); err != nil {
 		t.Fatalf("migrate down 0004: %v", err)
 	}
 
@@ -1165,6 +1173,10 @@ func TestDeploymentLifecycleMigrationDownFailsSafelyOnSharedPredecessor(
 		"deploy-2",
 	); err != nil {
 		t.Fatalf("set active deployment: %v", err)
+	}
+
+	if err := storage.MigrateDown(ctx, db, migrations.Files); err != nil {
+		t.Fatalf("migrate down 0005: %v", err)
 	}
 
 	err := storage.MigrateDown(ctx, db, migrations.Files)

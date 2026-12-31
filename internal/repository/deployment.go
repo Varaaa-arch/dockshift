@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	"dockshift/internal/deployment"
 )
@@ -146,6 +147,23 @@ func (r *DeploymentRepository) WithTx(
 	return &DeploymentRepository{db: tx}
 }
 
+// WithTransaction runs fn inside a transaction using the repository's
+// database handle. If the repository is already bound to a transaction,
+// that transaction is reused without nesting.
+func (r *DeploymentRepository) WithTransaction(
+	ctx context.Context,
+	fn func(tx *sql.Tx) error,
+) error {
+	return withTransaction(ctx, r.db, func(db DBTX) error {
+		tx, ok := db.(*sql.Tx)
+		if !ok {
+			return errUnsupportedDBHandle
+		}
+
+		return fn(tx)
+	})
+}
+
 // Create validates deployment relationships and inserts the record in
 // one transaction. replaces_deployment_id and rollback_target_deployment_id
 // must reference existing deployments in the same project. When bound
@@ -225,6 +243,19 @@ func (r *DeploymentRepository) Create(
 			record.FinishedAt,
 		)
 		if err != nil {
+			if isDeploymentInProgressUniqueError(err) {
+				return &DeploymentInProgressError{
+					ProjectID: record.ProjectID,
+				}
+			}
+
+			if IsBusyError(err) {
+				return &DatabaseBusyError{
+					Operation: "insert deployment",
+					Err:       err,
+				}
+			}
+
 			return fmt.Errorf("insert deployment: %w", err)
 		}
 
@@ -400,6 +431,36 @@ func (r *DeploymentRepository) UpdateState(
 	}
 
 	return updated, result, nil
+}
+
+// FindInProgressByProjectID returns the project's in-progress
+// deployment, if any. The partial unique index guarantees at most one.
+func (r *DeploymentRepository) FindInProgressByProjectID(
+	ctx context.Context,
+	projectID string,
+) (*Deployment, error) {
+	row := r.db.QueryRowContext(ctx, `
+		SELECT
+			id,
+			project_id,
+			image_tag,
+			kind,
+			state,
+			state_version,
+			replaces_deployment_id,
+			rollback_target_deployment_id,
+			error_message,
+			created_at,
+			started_at,
+			finished_at
+		FROM deployments
+		WHERE project_id = ?
+			AND state IN ('queued', 'pulling', 'starting', 'healthcheck')
+		ORDER BY created_at DESC, id DESC
+		LIMIT 1
+	`, projectID)
+
+	return scanDeployment(row)
 }
 
 // FindActiveByProjectID returns the deployment currently referenced by
@@ -631,6 +692,21 @@ func findDeploymentByID(
 	`, id)
 
 	return scanDeployment(row)
+}
+
+func isDeploymentInProgressUniqueError(err error) bool {
+	if !isSQLiteUniqueError(err) {
+		return false
+	}
+
+	message := err.Error()
+
+	return strings.Contains(message, "deployments.project_id") ||
+		strings.Contains(message, "deployments.project") ||
+		strings.Contains(
+			message,
+			"idx_deployments_one_in_progress_per_project",
+		)
 }
 
 func scanDeployment(row interface {

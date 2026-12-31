@@ -523,6 +523,30 @@ func TestMigrationRollback(t *testing.T) {
 		"env_vars",
 		"deployments",
 		"agent_pairings",
+		"deployment_requests",
+	}
+
+	// Rollback migration 0005_deployment_requests.
+	if err := storage.MigrateDown(
+		ctx, db, migrations.Files,
+	); err != nil {
+		t.Fatalf(
+			"rollback deployment requests migration: %v", err,
+		)
+	}
+
+	if count := countTables("deployment_requests"); count != 0 {
+		t.Errorf(
+			"expected deployment_requests table removed after rolling back 0005, got %d",
+			count,
+		)
+	}
+
+	if count := countTables(allTables...); count != 6 {
+		t.Errorf(
+			"expected 6 tables after rolling back 0005, got %d",
+			count,
+		)
 	}
 
 	// Rollback migration 0004_deployment_lifecycle.
@@ -656,9 +680,9 @@ func TestMigrationRollback(t *testing.T) {
 		)
 	}
 
-	if count := countTables(allTables...); count != 6 {
+	if count := countTables(allTables...); count != 7 {
 		t.Errorf(
-			"expected 6 tables after reapply, got %d",
+			"expected 7 tables after reapply, got %d",
 			count,
 		)
 	}
@@ -676,6 +700,23 @@ func TestMigrationRollback(t *testing.T) {
 		t.Errorf(
 			"expected state_version restored, got %d",
 			legacyColumn,
+		)
+	}
+
+	var requestTableCount int
+
+	if err := db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM sqlite_master
+		WHERE type = 'table' AND name = 'deployment_requests'
+	`).Scan(&requestTableCount); err != nil {
+		t.Fatalf("check re-applied deployment_requests table: %v", err)
+	}
+
+	if requestTableCount != 1 {
+		t.Errorf(
+			"expected deployment_requests table restored after reapply, got %d",
+			requestTableCount,
 		)
 	}
 }
