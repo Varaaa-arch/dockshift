@@ -61,6 +61,27 @@ func run() error {
 	pairingRepo := repository.NewPairingRepository(db)
 	pairingService := service.NewPairingService(pairingRepo)
 
+	deploymentRepo := repository.NewDeploymentRepository(db)
+	projectRepo := repository.NewProjectRepository(db)
+	taskRepo := repository.NewAgentTaskRepository(db)
+	taskService := service.NewAgentTaskService(
+		taskRepo,
+		deploymentRepo,
+		projectRepo,
+	)
+
+	recovered, err := taskService.RecoverExpiredLeases(ctx)
+	if err != nil {
+		return fmt.Errorf("recover expired agent task leases: %w", err)
+	}
+	if len(recovered.Requeued) > 0 || len(recovered.Failed) > 0 {
+		log.Printf(
+			"agent task recovery: requeued=%d failed=%d",
+			len(recovered.Requeued),
+			len(recovered.Failed),
+		)
+	}
+
 	tokens := security.NewTokenManager(24 * time.Hour)
 
 	adminEmail := os.Getenv("DOCKSHIFT_ADMIN_EMAIL")
@@ -92,6 +113,7 @@ func run() error {
 			tokens,
 			pairingService,
 			nodeService,
+			taskService,
 		),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,

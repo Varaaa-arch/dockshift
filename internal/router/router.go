@@ -39,12 +39,19 @@ func NewWithServices(
 	tokens *security.TokenManager,
 	pairings *service.PairingService,
 	nodes *service.NodeService,
+	taskServices ...*service.AgentTaskService,
 ) http.Handler {
 	r := chi.NewRouter()
+
+	var taskService *service.AgentTaskService
+	if len(taskServices) > 0 {
+		taskService = taskServices[0]
+	}
 
 	authHandler := handler.NewAuthHandler(users, tokens)
 	pairingHandler := handler.NewPairingHandler(pairings)
 	heartbeatHandler := handler.NewHeartbeatHandler(nodes)
+	agentTaskHandler := handler.NewAgentTaskHandler(taskService)
 
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
@@ -79,6 +86,14 @@ func NewWithServices(
 				r.Post(
 					"/heartbeat",
 					heartbeatHandler.Handle,
+				)
+				r.Post(
+					"/tasks/poll",
+					agentTaskHandler.Poll,
+				)
+				r.Post(
+					"/tasks/{task_id}/renew",
+					agentTaskHandler.Renew,
 				)
 			})
 		})
