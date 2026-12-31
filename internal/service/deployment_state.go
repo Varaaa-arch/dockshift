@@ -763,6 +763,14 @@ func applyActiveCutoverTx(
 				"rollback deployment cannot replace itself",
 			)
 		}
+		if currentActiveID == "" || replacesID != currentActiveID {
+			return newDeploymentCutoverError(
+				activated.Kind,
+				activated.ID,
+				replacesID,
+				"replaced deployment is not the project's current active deployment",
+			)
+		}
 
 	default:
 		return fmt.Errorf(

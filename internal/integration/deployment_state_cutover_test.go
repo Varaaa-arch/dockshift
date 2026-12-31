@@ -1331,6 +1331,162 @@ func TestDeploymentStateServiceRollbackCutoverRequiresCurrentSource(t *testing.T
 	}
 }
 
+func TestDeploymentStateServiceRollbackCutoverPointerMismatchPrecedence(t *testing.T) {
+	env := newAgentTaskTestEnv(t)
+
+	currentActive := createActiveDeploymentFixture(
+		t,
+		env,
+		"deploy-current-active",
+		"project-1",
+		"v-current",
+	)
+	target := createActiveDeploymentFixture(
+		t,
+		env,
+		"deploy-target",
+		"project-1",
+		"v-target",
+	)
+	// Keep project pointer on the real current active source.
+	if err := env.deployments.SetActiveDeployment(
+		env.ctx,
+		"project-1",
+		currentActive.ID,
+	); err != nil {
+		t.Fatalf("restore project active pointer: %v", err)
+	}
+
+	// Cross-project deployment exists, but is invalid as rollback source for
+	// project-1 and does not match project-1's active pointer.
+	crossProjectSource := createActiveDeploymentFixture(
+		t,
+		env,
+		"deploy-cross-project-source",
+		"project-2",
+		"v-other",
+	)
+
+	createTestDeployment(t, env.deployments, repository.Deployment{
+		ID:        "deploy-rollback-precedence",
+		ProjectID: "project-1",
+		ImageTag:  target.ImageTag,
+		Kind:      deployment.KindRollback,
+		State:     deployment.StateQueued,
+		ReplacesDeploymentID: sql.NullString{
+			String: currentActive.ID,
+			Valid:  true,
+		},
+		RollbackTargetDeploymentID: sql.NullString{
+			String: target.ID,
+			Valid:  true,
+		},
+	})
+	if _, err := env.db.ExecContext(env.ctx, `
+		UPDATE deployments
+		SET replaces_deployment_id = ?
+		WHERE id = ?
+	`, crossProjectSource.ID, "deploy-rollback-precedence"); err != nil {
+		t.Fatalf("set cross-project replaces_deployment_id: %v", err)
+	}
+
+	createPendingTaskForDeployment(
+		t,
+		env,
+		"task-rollback-precedence",
+		"deploy-rollback-precedence",
+		"node-1",
+	)
+	assignment := leasePendingTask(t, env, "node-1")
+	driveLeasedDeploymentStates(
+		t,
+		env,
+		assignment,
+		"node-1",
+		deployment.StatePulling,
+		deployment.StateStarting,
+		deployment.StateHealthcheck,
+	)
+
+	rollbackBefore := captureDeploymentStateSnapshot(
+		t,
+		env,
+		"deploy-rollback-precedence",
+		assignment.TaskID,
+		"project-1",
+	)
+	currentBefore := *mustFindDeployment(t, env, currentActive.ID)
+	targetBefore := *mustFindDeployment(t, env, target.ID)
+	crossProjectBefore := *mustFindDeployment(t, env, crossProjectSource.ID)
+
+	result, err := reportDeploymentState(
+		env,
+		assignment.DeploymentID,
+		assignment.TaskID,
+		"node-1",
+		assignment.LeaseToken,
+		deployment.StateActive,
+		3,
+		"",
+	)
+	if result != nil {
+		t.Fatalf("pointer-mismatch precedence returned result: %+v", result)
+	}
+	if !errors.Is(err, service.ErrRollbackCutover) {
+		t.Fatalf(
+			"pointer-mismatch precedence error = %v, want ErrRollbackCutover",
+			err,
+		)
+	}
+	if errors.Is(err, repository.ErrCrossProjectDeployment) {
+		t.Fatalf("error should not be cross-project lookup error: %v", err)
+	}
+	if errors.Is(err, repository.ErrDeploymentNotFound) {
+		t.Fatalf("error should not be source lookup not-found error: %v", err)
+	}
+
+	rollbackBefore.assertUnchanged(
+		t,
+		env,
+		"deploy-rollback-precedence",
+		assignment.TaskID,
+		"project-1",
+	)
+	currentAfter := *mustFindDeployment(t, env, currentActive.ID)
+	if !reflect.DeepEqual(currentAfter, currentBefore) {
+		t.Errorf(
+			"pointer-mismatch precedence changed current active:\n before=%+v\n after=%+v",
+			currentBefore,
+			currentAfter,
+		)
+	}
+	targetAfter := *mustFindDeployment(t, env, target.ID)
+	if !reflect.DeepEqual(targetAfter, targetBefore) {
+		t.Errorf(
+			"pointer-mismatch precedence changed target:\n before=%+v\n after=%+v",
+			targetBefore,
+			targetAfter,
+		)
+	}
+	crossProjectAfter := *mustFindDeployment(t, env, crossProjectSource.ID)
+	if !reflect.DeepEqual(crossProjectAfter, crossProjectBefore) {
+		t.Errorf(
+			"pointer-mismatch precedence changed cross-project deployment:\n before=%+v\n after=%+v",
+			crossProjectBefore,
+			crossProjectAfter,
+		)
+	}
+	if events := mustListDeploymentEvents(t, env, currentActive.ID); len(events) != 0 {
+		t.Errorf("current active events = %d, want 0", len(events))
+	}
+	if events := mustListDeploymentEvents(t, env, crossProjectSource.ID); len(events) != 0 {
+		t.Errorf("cross-project source events = %d, want 0", len(events))
+	}
+	if events := mustListDeploymentEvents(t, env, "deploy-rollback-precedence"); len(events) != 3 {
+		t.Errorf("rollback events = %d, want 3", len(events))
+	}
+}
+
 func TestDeploymentStateServiceAtomicRollbackOnInjectedFailures(t *testing.T) {
 	t.Run("event insert failure rolls back state report", func(t *testing.T) {
 		env := newAgentTaskTestEnv(t)
