@@ -53,6 +53,7 @@ func NewWithServices(
 		nodes,
 		taskService,
 		nil,
+		nil,
 	)
 }
 
@@ -73,6 +74,29 @@ func NewWithDeploymentState(
 		nodes,
 		tasks,
 		states,
+		nil,
+	)
+}
+
+// NewWithObservability wires all services including Phase 3.7 deployment
+// log ingestion and admin read APIs.
+func NewWithObservability(
+	users *service.UserService,
+	tokens *security.TokenManager,
+	pairings *service.PairingService,
+	nodes *service.NodeService,
+	tasks *service.AgentTaskService,
+	states *service.DeploymentStateService,
+	logs *service.DeploymentLogService,
+) http.Handler {
+	return newRouter(
+		users,
+		tokens,
+		pairings,
+		nodes,
+		tasks,
+		states,
+		logs,
 	)
 }
 
@@ -83,6 +107,7 @@ func newRouter(
 	nodes *service.NodeService,
 	taskService *service.AgentTaskService,
 	stateService *service.DeploymentStateService,
+	logService *service.DeploymentLogService,
 ) http.Handler {
 	r := chi.NewRouter()
 
@@ -93,6 +118,7 @@ func newRouter(
 	deploymentStateHandler := handler.NewDeploymentStateHandler(
 		stateService,
 	)
+	deploymentLogHandler := handler.NewDeploymentLogHandler(logService)
 
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
@@ -116,6 +142,20 @@ func newRouter(
 			r.Get("/projects", handler.NotImplemented)
 			r.Get("/nodes", handler.NotImplemented)
 			r.Get("/deployments", handler.NotImplemented)
+
+			// Phase 3.7 admin read APIs.
+			r.Get(
+				"/deployments/{deployment_id}",
+				deploymentLogHandler.GetDeployment,
+			)
+			r.Get(
+				"/deployments/{deployment_id}/logs",
+				deploymentLogHandler.GetDeploymentLogs,
+			)
+			r.Get(
+				"/projects/{project_id}/deployments",
+				deploymentLogHandler.GetProjectDeployments,
+			)
 		})
 
 		r.Route("/agent", func(r chi.Router) {
@@ -139,6 +179,11 @@ func newRouter(
 				r.Post(
 					"/deployments/{deployment_id}/state",
 					deploymentStateHandler.ReportState,
+				)
+				// Phase 3.7 agent log ingestion.
+				r.Post(
+					"/deployments/{deployment_id}/logs",
+					deploymentLogHandler.IngestLogs,
 				)
 			})
 		})

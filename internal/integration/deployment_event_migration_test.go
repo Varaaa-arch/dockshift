@@ -416,6 +416,16 @@ func TestDeploymentEventsMigrationFreshSchemaAndDown(t *testing.T) {
 
 	assertForeignKeyCheckEmpty(t, db)
 
+	// Roll back migration 0008 (deployment_logs) first so we can test
+	// the 0007 down migration in isolation.
+	if err := storage.MigrateDown(
+		ctx,
+		db,
+		migrations.Files,
+	); err != nil {
+		t.Fatalf("migrate down 0008: %v", err)
+	}
+
 	if err := storage.MigrateDown(
 		ctx,
 		db,
@@ -473,7 +483,7 @@ func TestDeploymentEventsMigrationFreshSchemaAndDown(t *testing.T) {
 		db,
 		migrations.Files,
 	); err != nil {
-		t.Fatalf("reapply 0007: %v", err)
+		t.Fatalf("reapply all migrations: %v", err)
 	}
 
 	if err := db.QueryRowContext(ctx, `
@@ -481,8 +491,10 @@ func TestDeploymentEventsMigrationFreshSchemaAndDown(t *testing.T) {
 	`).Scan(&latestVersion); err != nil {
 		t.Fatalf("read latest migration version after reapply: %v", err)
 	}
-	if latestVersion != 7 {
-		t.Errorf("latest migration version after reapply = %d, want 7", latestVersion)
+	// MigrateUp applies all pending migrations, so after reapply the
+	// latest version is 8 (the deployment_logs migration).
+	if latestVersion != 8 {
+		t.Errorf("latest migration version after reapply = %d, want 8", latestVersion)
 	}
 	if count := countTestRows(t, db, "deployment_events"); count != 0 {
 		t.Errorf("deployment_events after reapply = %d, want 0", count)
@@ -846,9 +858,9 @@ func TestDeploymentEventsMigrationUpgradeExistingDatabaseAndReopen(t *testing.T)
 		db.Close()
 		t.Fatalf("read latest migration version: %v", err)
 	}
-	if latestVersion != 7 {
+	if latestVersion != 8 {
 		db.Close()
-		t.Fatalf("latest migration version = %d, want 7", latestVersion)
+		t.Fatalf("latest migration version = %d, want 8", latestVersion)
 	}
 	if count := countTestRows(t, db, "deployments"); count != 1 {
 		db.Close()

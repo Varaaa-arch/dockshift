@@ -430,6 +430,10 @@ func TestAgentTasksMigrationFreshSchemaAndDown(t *testing.T) {
 	}
 
 	if err := storage.MigrateDown(ctx, db, migrations.Files); err != nil {
+		t.Fatalf("migrate down 0008: %v", err)
+	}
+
+	if err := storage.MigrateDown(ctx, db, migrations.Files); err != nil {
 		t.Fatalf("migrate down 0007: %v", err)
 	}
 
@@ -601,8 +605,8 @@ func TestAgentTasksMigrationExistingDatabaseUpDown(t *testing.T) {
 	`).Scan(&latestVersion); err != nil {
 		t.Fatalf("read latest migration version: %v", err)
 	}
-	if latestVersion != 7 {
-		t.Errorf("latest migration version = %d, want 7", latestVersion)
+	if latestVersion != 8 {
+		t.Errorf("latest migration version = %d, want 8", latestVersion)
 	}
 
 	verifyExistingData := func(t *testing.T) {
@@ -667,6 +671,10 @@ func TestAgentTasksMigrationExistingDatabaseUpDown(t *testing.T) {
 		got.Attempt != 0 ||
 		got.MaxAttempts != 3 {
 		t.Errorf("unexpected task after migration: %+v", got)
+	}
+
+	if err := storage.MigrateDown(ctx, db, migrations.Files); err != nil {
+		t.Fatalf("migrate down 0008 on existing database: %v", err)
 	}
 
 	if err := storage.MigrateDown(ctx, db, migrations.Files); err != nil {
