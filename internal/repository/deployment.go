@@ -321,6 +321,19 @@ func (r *DeploymentRepository) ListByProjectID(
 	return deployments, nil
 }
 
+// DeploymentTransitionParams describes a deployment state transition
+// applied by ApplyStateTransition. OccurredAt and ErrorMessage are
+// optional; when OccurredAt is empty SQLite CURRENT_TIMESTAMP is used
+// for newly populated lifecycle timestamps.
+type DeploymentTransitionParams struct {
+	ID              string
+	NextState       deployment.State
+	Source          deployment.Source
+	ExpectedVersion uint64
+	OccurredAt      string
+	ErrorMessage    string
+}
+
 // UpdateState applies a state transition using optimistic concurrency.
 // The read, transition validation, and conditional write run in one
 // transaction. A same-state retry is accepted as an idempotent no-op
@@ -332,13 +345,30 @@ func (r *DeploymentRepository) UpdateState(
 	source deployment.Source,
 	expectedVersion uint64,
 ) (*Deployment, deployment.TransitionResult, error) {
+	return r.ApplyStateTransition(ctx, DeploymentTransitionParams{
+		ID:              id,
+		NextState:       next,
+		Source:          source,
+		ExpectedVersion: expectedVersion,
+	})
+}
+
+// ApplyStateTransition applies a state transition using the shared
+// deployment state machine and optimistic concurrency. When OccurredAt
+// is supplied it is used for started_at/finished_at timestamps so state
+// reporting can use the service clock. ErrorMessage is stored only for
+// transitions to failed.
+func (r *DeploymentRepository) ApplyStateTransition(
+	ctx context.Context,
+	params DeploymentTransitionParams,
+) (*Deployment, deployment.TransitionResult, error) {
 	var updated *Deployment
 	var result deployment.TransitionResult
 
 	err := withTransaction(ctx, r.db, func(tx DBTX) error {
-		current, err := findDeploymentByID(ctx, tx, id)
+		current, err := findDeploymentByID(ctx, tx, params.ID)
 		if errors.Is(err, sql.ErrNoRows) {
-			return &DeploymentNotFoundError{ID: id}
+			return &DeploymentNotFoundError{ID: params.ID}
 		}
 		if err != nil {
 			return fmt.Errorf("read deployment for state update: %w", err)
@@ -350,9 +380,9 @@ func (r *DeploymentRepository) UpdateState(
 		}
 
 		transition, err := snapshot.Apply(
-			next,
-			source,
-			expectedVersion,
+			params.NextState,
+			params.Source,
+			params.ExpectedVersion,
 		)
 		if err != nil {
 			return err
@@ -365,20 +395,28 @@ func (r *DeploymentRepository) UpdateState(
 			return nil
 		}
 
+		occurredAt := strings.TrimSpace(params.OccurredAt)
+		errorMessage := strings.TrimSpace(params.ErrorMessage)
+
 		res, err := tx.ExecContext(ctx, `
 			UPDATE deployments
 			SET
 				state = ?,
 				state_version = ?,
+				error_message = CASE
+					WHEN ? = 'failed' AND ? <> ''
+						THEN ?
+					ELSE error_message
+				END,
 				started_at = CASE
 					WHEN ? = 'pulling' AND started_at IS NULL
-						THEN CURRENT_TIMESTAMP
+						THEN COALESCE(NULLIF(?, ''), CURRENT_TIMESTAMP)
 					ELSE started_at
 				END,
 				finished_at = CASE
 					WHEN ? IN ('active', 'failed')
 						AND finished_at IS NULL
-						THEN CURRENT_TIMESTAMP
+						THEN COALESCE(NULLIF(?, ''), CURRENT_TIMESTAMP)
 					ELSE finished_at
 				END
 			WHERE id = ?
@@ -388,12 +426,24 @@ func (r *DeploymentRepository) UpdateState(
 			transition.State,
 			transition.Version,
 			transition.State,
+			errorMessage,
+			errorMessage,
 			transition.State,
-			id,
+			occurredAt,
+			transition.State,
+			occurredAt,
+			params.ID,
 			current.State,
-			expectedVersion,
+			current.StateVersion,
 		)
 		if err != nil {
+			if IsBusyError(err) {
+				return &DatabaseBusyError{
+					Operation: "update deployment state",
+					Err:       err,
+				}
+			}
+
 			return fmt.Errorf("update deployment state: %w", err)
 		}
 
@@ -409,21 +459,21 @@ func (r *DeploymentRepository) UpdateState(
 				SELECT state_version
 				FROM deployments
 				WHERE id = ?
-			`, id).Scan(&actual)
+			`, params.ID).Scan(&actual)
 			if errors.Is(err, sql.ErrNoRows) {
-				return &DeploymentNotFoundError{ID: id}
+				return &DeploymentNotFoundError{ID: params.ID}
 			}
 			if err != nil {
 				return fmt.Errorf("read deployment conflict: %w", err)
 			}
 
 			return &deployment.VersionConflictError{
-				Expected: expectedVersion,
+				Expected: params.ExpectedVersion,
 				Actual:   uint64(actual.Int64),
 			}
 		}
 
-		updated, err = findDeploymentByID(ctx, tx, id)
+		updated, err = findDeploymentByID(ctx, tx, params.ID)
 		if err != nil {
 			return fmt.Errorf("read updated deployment: %w", err)
 		}
