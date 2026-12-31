@@ -147,6 +147,12 @@ func (r *DeploymentRepository) WithTx(
 	return &DeploymentRepository{db: tx}
 }
 
+// AgentTaskRepository returns a task repository bound to the same
+// database handle (or transaction) as this deployment repository.
+func (r *DeploymentRepository) AgentTaskRepository() *AgentTaskRepository {
+	return &AgentTaskRepository{db: r.db}
+}
+
 // WithTransaction runs fn inside a transaction using the repository's
 // database handle. If the repository is already bound to a transaction,
 // that transaction is reused without nesting.

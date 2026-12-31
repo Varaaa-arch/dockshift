@@ -524,6 +524,30 @@ func TestMigrationRollback(t *testing.T) {
 		"deployments",
 		"agent_pairings",
 		"deployment_requests",
+		"agent_tasks",
+	}
+
+	// Rollback migration 0006_agent_tasks.
+	if err := storage.MigrateDown(
+		ctx, db, migrations.Files,
+	); err != nil {
+		t.Fatalf(
+			"rollback agent tasks migration: %v", err,
+		)
+	}
+
+	if count := countTables("agent_tasks"); count != 0 {
+		t.Errorf(
+			"expected agent_tasks table removed after rolling back 0006, got %d",
+			count,
+		)
+	}
+
+	if count := countTables(allTables...); count != 7 {
+		t.Errorf(
+			"expected 7 tables after rolling back 0006, got %d",
+			count,
+		)
 	}
 
 	// Rollback migration 0005_deployment_requests.
@@ -680,10 +704,27 @@ func TestMigrationRollback(t *testing.T) {
 		)
 	}
 
-	if count := countTables(allTables...); count != 7 {
+	if count := countTables(allTables...); count != 8 {
 		t.Errorf(
-			"expected 7 tables after reapply, got %d",
+			"expected 8 tables after reapply, got %d",
 			count,
+		)
+	}
+
+	var agentTaskTableCount int
+
+	if err := db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM sqlite_master
+		WHERE type = 'table' AND name = 'agent_tasks'
+	`).Scan(&agentTaskTableCount); err != nil {
+		t.Fatalf("check re-applied agent_tasks table: %v", err)
+	}
+
+	if agentTaskTableCount != 1 {
+		t.Errorf(
+			"expected agent_tasks table restored after reapply, got %d",
+			agentTaskTableCount,
 		)
 	}
 

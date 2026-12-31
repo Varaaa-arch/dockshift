@@ -11,6 +11,7 @@ import (
 
 	"dockshift/internal/deployment"
 	"dockshift/internal/repository"
+	"dockshift/internal/task"
 )
 
 const maxIdempotentAttempts = 3
@@ -136,18 +137,33 @@ type RollbackInput struct {
 type DeploymentOperationResult struct {
 	Deployment repository.Deployment
 	Request    repository.DeploymentRequest
+	Task       *repository.AgentTask
 	Replay     bool
 }
 
+// NewDeploymentServiceWithIdempotency constructs the idempotent deploy and
+// rollback service. When no explicit task repository is supplied, one is
+// derived from the deployment repository's database handle so deployment,
+// request, and initial agent task creation stay in one transaction.
 func NewDeploymentServiceWithIdempotency(
 	deployments *repository.DeploymentRepository,
 	projects *repository.ProjectRepository,
 	requests *repository.DeploymentRequestRepository,
+	taskRepositories ...*repository.AgentTaskRepository,
 ) *DeploymentService {
+	var tasks *repository.AgentTaskRepository
+
+	if len(taskRepositories) > 0 && taskRepositories[0] != nil {
+		tasks = taskRepositories[0]
+	} else if deployments != nil {
+		tasks = deployments.AgentTaskRepository()
+	}
+
 	return &DeploymentService{
 		deployments: deployments,
 		projects:    projects,
 		requests:    requests,
+		tasks:       tasks,
 	}
 }
 
@@ -158,7 +174,8 @@ func (s *DeploymentService) Deploy(
 	if s == nil ||
 		s.deployments == nil ||
 		s.projects == nil ||
-		s.requests == nil {
+		s.requests == nil ||
+		s.tasks == nil {
 		return nil, ErrDeploymentServiceNotConfigured
 	}
 
@@ -207,7 +224,7 @@ func (s *DeploymentService) Deploy(
 		func(
 			ctx context.Context,
 			repos idempotentRepositories,
-		) (repository.Deployment, error) {
+		) (builtDeployment, error) {
 			return buildDeployRecord(
 				ctx,
 				repos,
@@ -225,7 +242,8 @@ func (s *DeploymentService) Rollback(
 	if s == nil ||
 		s.deployments == nil ||
 		s.projects == nil ||
-		s.requests == nil {
+		s.requests == nil ||
+		s.tasks == nil {
 		return nil, ErrDeploymentServiceNotConfigured
 	}
 
@@ -276,7 +294,7 @@ func (s *DeploymentService) Rollback(
 		func(
 			ctx context.Context,
 			repos idempotentRepositories,
-		) (repository.Deployment, error) {
+		) (builtDeployment, error) {
 			return buildRollbackRecord(
 				ctx,
 				repos,
@@ -292,15 +310,21 @@ func buildDeployRecord(
 	repos idempotentRepositories,
 	projectID string,
 	imageTag string,
-) (repository.Deployment, error) {
-	if _, err := repos.projects.FindByID(ctx, projectID); err != nil {
+) (builtDeployment, error) {
+	project, err := repos.projects.FindByID(ctx, projectID)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return repository.Deployment{}, &repository.ProjectNotFoundError{
+			return builtDeployment{}, &repository.ProjectNotFoundError{
 				ID: projectID,
 			}
 		}
 
-		return repository.Deployment{}, err
+		return builtDeployment{}, err
+	}
+
+	nodeID, err := projectNodeID(projectID, project)
+	if err != nil {
+		return builtDeployment{}, err
 	}
 
 	inProgress, err := repos.deployments.FindInProgressByProjectID(
@@ -308,26 +332,29 @@ func buildDeployRecord(
 		projectID,
 	)
 	if err == nil {
-		return repository.Deployment{}, &repository.DeploymentInProgressError{
+		return builtDeployment{}, &repository.DeploymentInProgressError{
 			ProjectID:    projectID,
 			DeploymentID: inProgress.ID,
 		}
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return repository.Deployment{}, err
+		return builtDeployment{}, err
 	}
 
 	deploymentID, err := generateOperationID("dep")
 	if err != nil {
-		return repository.Deployment{}, err
+		return builtDeployment{}, err
 	}
 
-	return repository.Deployment{
-		ID:        deploymentID,
-		ProjectID: projectID,
-		ImageTag:  imageTag,
-		Kind:      deployment.KindDeploy,
-		State:     deployment.StateQueued,
+	return builtDeployment{
+		Deployment: repository.Deployment{
+			ID:        deploymentID,
+			ProjectID: projectID,
+			ImageTag:  imageTag,
+			Kind:      deployment.KindDeploy,
+			State:     deployment.StateQueued,
+		},
+		NodeID: nodeID,
 	}, nil
 }
 
@@ -336,30 +363,36 @@ func buildRollbackRecord(
 	repos idempotentRepositories,
 	projectID string,
 	targetDeploymentID string,
-) (repository.Deployment, error) {
-	if _, err := repos.projects.FindByID(ctx, projectID); err != nil {
+) (builtDeployment, error) {
+	project, err := repos.projects.FindByID(ctx, projectID)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return repository.Deployment{}, &repository.ProjectNotFoundError{
+			return builtDeployment{}, &repository.ProjectNotFoundError{
 				ID: projectID,
 			}
 		}
 
-		return repository.Deployment{}, err
+		return builtDeployment{}, err
+	}
+
+	nodeID, err := projectNodeID(projectID, project)
+	if err != nil {
+		return builtDeployment{}, err
 	}
 
 	target, err := repos.deployments.FindByID(ctx, targetDeploymentID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return repository.Deployment{}, &repository.DeploymentNotFoundError{
+			return builtDeployment{}, &repository.DeploymentNotFoundError{
 				ID: targetDeploymentID,
 			}
 		}
 
-		return repository.Deployment{}, err
+		return builtDeployment{}, err
 	}
 
 	if target.ProjectID != projectID {
-		return repository.Deployment{}, &repository.CrossProjectDeploymentError{
+		return builtDeployment{}, &repository.CrossProjectDeploymentError{
 			ProjectID:    projectID,
 			DeploymentID: targetDeploymentID,
 			Field:        "rollback_target_deployment_id",
@@ -368,7 +401,7 @@ func buildRollbackRecord(
 
 	if target.State != deployment.StateActive &&
 		target.State != deployment.StateRolledBack {
-		return repository.Deployment{}, &RollbackTargetNotEligibleError{
+		return builtDeployment{}, &RollbackTargetNotEligibleError{
 			TargetID: target.ID,
 			State:    target.State,
 		}
@@ -380,22 +413,22 @@ func buildRollbackRecord(
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return repository.Deployment{}, &NoActiveDeploymentError{
+			return builtDeployment{}, &NoActiveDeploymentError{
 				ProjectID: projectID,
 			}
 		}
 
-		return repository.Deployment{}, err
+		return builtDeployment{}, err
 	}
 
 	if currentActive.State != deployment.StateActive {
-		return repository.Deployment{}, &NoActiveDeploymentError{
+		return builtDeployment{}, &NoActiveDeploymentError{
 			ProjectID: projectID,
 		}
 	}
 
 	if target.ID == currentActive.ID {
-		return repository.Deployment{}, &RollbackTargetIsCurrentError{
+		return builtDeployment{}, &RollbackTargetIsCurrentError{
 			ProjectID: projectID,
 			TargetID:  target.ID,
 		}
@@ -406,35 +439,66 @@ func buildRollbackRecord(
 		projectID,
 	)
 	if err == nil {
-		return repository.Deployment{}, &repository.DeploymentInProgressError{
+		return builtDeployment{}, &repository.DeploymentInProgressError{
 			ProjectID:    projectID,
 			DeploymentID: inProgress.ID,
 		}
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return repository.Deployment{}, err
+		return builtDeployment{}, err
 	}
 
 	deploymentID, err := generateOperationID("dep")
 	if err != nil {
-		return repository.Deployment{}, err
+		return builtDeployment{}, err
 	}
 
-	return repository.Deployment{
-		ID:        deploymentID,
-		ProjectID: projectID,
-		ImageTag:  target.ImageTag,
-		Kind:      deployment.KindRollback,
-		State:     deployment.StateQueued,
-		ReplacesDeploymentID: sql.NullString{
-			String: currentActive.ID,
-			Valid:  true,
+	return builtDeployment{
+		Deployment: repository.Deployment{
+			ID:        deploymentID,
+			ProjectID: projectID,
+			ImageTag:  target.ImageTag,
+			Kind:      deployment.KindRollback,
+			State:     deployment.StateQueued,
+			ReplacesDeploymentID: sql.NullString{
+				String: currentActive.ID,
+				Valid:  true,
+			},
+			RollbackTargetDeploymentID: sql.NullString{
+				String: target.ID,
+				Valid:  true,
+			},
 		},
-		RollbackTargetDeploymentID: sql.NullString{
-			String: target.ID,
-			Valid:  true,
-		},
+		NodeID: nodeID,
 	}, nil
+}
+
+type builtDeployment struct {
+	Deployment repository.Deployment
+	NodeID     string
+}
+
+func projectNodeID(
+	projectID string,
+	project *repository.Project,
+) (string, error) {
+	if project == nil {
+		return "", &repository.InvalidProjectNodeError{
+			ProjectID: projectID,
+			Reason:    "project is missing",
+		}
+	}
+
+	nodeID := strings.TrimSpace(project.NodeID)
+	if nodeID == "" {
+		return "", &repository.InvalidProjectNodeError{
+			ProjectID: projectID,
+			NodeID:    project.NodeID,
+			Reason:    "project has no node",
+		}
+	}
+
+	return nodeID, nil
 }
 
 type idempotentOperationParams struct {
@@ -450,12 +514,13 @@ type idempotentRepositories struct {
 	deployments *repository.DeploymentRepository
 	projects    *repository.ProjectRepository
 	requests    *repository.DeploymentRequestRepository
+	tasks       *repository.AgentTaskRepository
 }
 
 type buildDeploymentFunc func(
 	ctx context.Context,
 	repos idempotentRepositories,
-) (repository.Deployment, error)
+) (builtDeployment, error)
 
 func (s *DeploymentService) executeIdempotent(
 	ctx context.Context,
@@ -505,7 +570,8 @@ func (s *DeploymentService) executeIdempotent(
 	}
 
 	if errors.Is(lastErr, repository.ErrDeploymentInProgress) ||
-		errors.Is(lastErr, repository.ErrIdempotencyConflict) {
+		errors.Is(lastErr, repository.ErrIdempotencyConflict) ||
+		errors.Is(lastErr, repository.ErrConcurrentTaskConflict) {
 		return nil, lastErr
 	}
 
@@ -527,6 +593,7 @@ func (s *DeploymentService) tryIdempotent(
 				deployments: s.deployments.WithTx(tx),
 				projects:    s.projects.WithTx(tx),
 				requests:    s.requests.WithTx(tx),
+				tasks:       s.tasks.WithTx(tx),
 			}
 
 			existing, err := repos.requests.FindByScopeAndKey(
@@ -540,6 +607,7 @@ func (s *DeploymentService) tryIdempotent(
 				resolved, resolveErr := resolveExistingRequest(
 					ctx,
 					repos.deployments,
+					repos.tasks,
 					existing,
 					params,
 				)
@@ -556,12 +624,18 @@ func (s *DeploymentService) tryIdempotent(
 				return err
 			}
 
-			deploymentRecord, err := build(ctx, repos)
+			built, err := build(ctx, repos)
+			if err != nil {
+				return err
+			}
+			deploymentRecord := built.Deployment
+
+			requestID, err := generateOperationID("req")
 			if err != nil {
 				return err
 			}
 
-			requestID, err := generateOperationID("req")
+			taskID, err := generateOperationID("task")
 			if err != nil {
 				return err
 			}
@@ -592,6 +666,18 @@ func (s *DeploymentService) tryIdempotent(
 				return err
 			}
 
+			taskRecord := repository.AgentTask{
+				ID:           taskID,
+				DeploymentID: deploymentRecord.ID,
+				NodeID:       built.NodeID,
+				Status:       task.StatusPending,
+				Attempt:      0,
+				MaxAttempts:  task.DefaultMaxAttempts,
+			}
+			if err := repos.tasks.Create(ctx, taskRecord); err != nil {
+				return err
+			}
+
 			storedDeployment, err := repos.deployments.FindByID(
 				ctx,
 				deploymentRecord.ID,
@@ -611,9 +697,18 @@ func (s *DeploymentService) tryIdempotent(
 				return err
 			}
 
+			storedTask, err := repos.tasks.FindByDeploymentID(
+				ctx,
+				deploymentRecord.ID,
+			)
+			if err != nil {
+				return err
+			}
+
 			result = &DeploymentOperationResult{
 				Deployment: *storedDeployment,
 				Request:    *storedRequest,
+				Task:       storedTask,
 				Replay:     false,
 			}
 
@@ -624,6 +719,7 @@ func (s *DeploymentService) tryIdempotent(
 		if insertPhase &&
 			(errors.Is(err, repository.ErrIdempotencyConflict) ||
 				errors.Is(err, repository.ErrDeploymentInProgress) ||
+				errors.Is(err, repository.ErrConcurrentTaskConflict) ||
 				repository.IsUniqueConstraintError(err)) {
 			return nil, true, err
 		}
@@ -657,6 +753,7 @@ func (s *DeploymentService) lookupExisting(
 	result, err := resolveExistingRequest(
 		ctx,
 		s.deployments,
+		s.tasks,
 		existing,
 		params,
 	)
@@ -670,6 +767,7 @@ func (s *DeploymentService) lookupExisting(
 func resolveExistingRequest(
 	ctx context.Context,
 	deployments *repository.DeploymentRepository,
+	tasks *repository.AgentTaskRepository,
 	existing *repository.DeploymentRequest,
 	params idempotentOperationParams,
 ) (*DeploymentOperationResult, error) {
@@ -693,11 +791,25 @@ func resolveExistingRequest(
 		return nil, err
 	}
 
-	return &DeploymentOperationResult{
+	result := &DeploymentOperationResult{
 		Deployment: *record,
 		Request:    *existing,
 		Replay:     true,
-	}, nil
+	}
+
+	if tasks != nil {
+		taskRecord, err := tasks.FindByDeploymentID(
+			ctx,
+			existing.DeploymentID,
+		)
+		if err == nil {
+			result.Task = taskRecord
+		} else if !errors.Is(err, repository.ErrTaskNotFound) {
+			return nil, err
+		}
+	}
+
+	return result, nil
 }
 
 func busyErrorFor(
@@ -747,6 +859,10 @@ func isSafeServiceError(err error) bool {
 		errors.Is(err, repository.ErrDeploymentInProgress),
 		errors.Is(err, repository.ErrIdempotencyConflict),
 		errors.Is(err, repository.ErrDatabaseBusy),
+		errors.Is(err, repository.ErrInvalidAgentTask),
+		errors.Is(err, repository.ErrInvalidProjectNode),
+		errors.Is(err, repository.ErrConcurrentTaskConflict),
+		errors.Is(err, task.ErrUnknownStatus),
 		errors.Is(err, ErrInvalidProjectID),
 		errors.Is(err, ErrInvalidDeploymentID),
 		errors.Is(err, ErrInvalidImageTag),

@@ -26,6 +26,7 @@ type DeploymentService struct {
 	deployments *repository.DeploymentRepository
 	projects    *repository.ProjectRepository
 	requests    *repository.DeploymentRequestRepository
+	tasks       *repository.AgentTaskRepository
 }
 
 func NewDeploymentService(
