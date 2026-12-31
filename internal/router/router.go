@@ -41,17 +41,58 @@ func NewWithServices(
 	nodes *service.NodeService,
 	taskServices ...*service.AgentTaskService,
 ) http.Handler {
-	r := chi.NewRouter()
-
 	var taskService *service.AgentTaskService
 	if len(taskServices) > 0 {
 		taskService = taskServices[0]
 	}
 
+	return newRouter(
+		users,
+		tokens,
+		pairings,
+		nodes,
+		taskService,
+		nil,
+	)
+}
+
+// NewWithDeploymentState wires all agent services, including lease-fenced
+// deployment state reporting.
+func NewWithDeploymentState(
+	users *service.UserService,
+	tokens *security.TokenManager,
+	pairings *service.PairingService,
+	nodes *service.NodeService,
+	tasks *service.AgentTaskService,
+	states *service.DeploymentStateService,
+) http.Handler {
+	return newRouter(
+		users,
+		tokens,
+		pairings,
+		nodes,
+		tasks,
+		states,
+	)
+}
+
+func newRouter(
+	users *service.UserService,
+	tokens *security.TokenManager,
+	pairings *service.PairingService,
+	nodes *service.NodeService,
+	taskService *service.AgentTaskService,
+	stateService *service.DeploymentStateService,
+) http.Handler {
+	r := chi.NewRouter()
+
 	authHandler := handler.NewAuthHandler(users, tokens)
 	pairingHandler := handler.NewPairingHandler(pairings)
 	heartbeatHandler := handler.NewHeartbeatHandler(nodes)
 	agentTaskHandler := handler.NewAgentTaskHandler(taskService)
+	deploymentStateHandler := handler.NewDeploymentStateHandler(
+		stateService,
+	)
 
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
@@ -94,6 +135,10 @@ func NewWithServices(
 				r.Post(
 					"/tasks/{task_id}/renew",
 					agentTaskHandler.Renew,
+				)
+				r.Post(
+					"/deployments/{deployment_id}/state",
+					deploymentStateHandler.ReportState,
 				)
 			})
 		})

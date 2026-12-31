@@ -23,10 +23,17 @@ type agentTaskHTTPEnv struct {
 	tokens map[string]string
 }
 
-func setupAgentTaskHTTPServer(t *testing.T) *agentTaskHTTPEnv {
+func setupAgentTaskHTTPServer(
+	t *testing.T,
+	stateOverrides ...*service.DeploymentStateService,
+) *agentTaskHTTPEnv {
 	t.Helper()
 
 	env := newAgentTaskTestEnv(t)
+	stateService := env.stateService
+	if len(stateOverrides) > 0 {
+		stateService = stateOverrides[0]
+	}
 
 	tokens := make(map[string]string, 2)
 	for _, nodeID := range []string{"node-1", "node-2"} {
@@ -51,12 +58,13 @@ func setupAgentTaskHTTPServer(t *testing.T) *agentTaskHTTPEnv {
 
 	nodes := service.NewNodeService(repository.NewNodeRepository(env.db))
 	server := httptest.NewServer(
-		router.NewWithServices(
+		router.NewWithDeploymentState(
 			nil,
 			security.NewTokenManager(24*time.Hour),
 			nil,
 			nodes,
 			env.taskService,
+			stateService,
 		),
 	)
 	t.Cleanup(server.Close)

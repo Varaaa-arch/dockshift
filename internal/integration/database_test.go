@@ -525,6 +525,30 @@ func TestMigrationRollback(t *testing.T) {
 		"agent_pairings",
 		"deployment_requests",
 		"agent_tasks",
+		"deployment_events",
+	}
+
+	// Rollback migration 0007_deployment_events.
+	if err := storage.MigrateDown(
+		ctx, db, migrations.Files,
+	); err != nil {
+		t.Fatalf(
+			"rollback deployment events migration: %v", err,
+		)
+	}
+
+	if count := countTables("deployment_events"); count != 0 {
+		t.Errorf(
+			"expected deployment_events table removed after rolling back 0007, got %d",
+			count,
+		)
+	}
+
+	if count := countTables(allTables...); count != 8 {
+		t.Errorf(
+			"expected 8 tables after rolling back 0007, got %d",
+			count,
+		)
 	}
 
 	// Rollback migration 0006_agent_tasks.
@@ -704,10 +728,27 @@ func TestMigrationRollback(t *testing.T) {
 		)
 	}
 
-	if count := countTables(allTables...); count != 8 {
+	if count := countTables(allTables...); count != 9 {
 		t.Errorf(
-			"expected 8 tables after reapply, got %d",
+			"expected 9 tables after reapply, got %d",
 			count,
+		)
+	}
+
+	var deploymentEventTableCount int
+
+	if err := db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM sqlite_master
+		WHERE type = 'table' AND name = 'deployment_events'
+	`).Scan(&deploymentEventTableCount); err != nil {
+		t.Fatalf("check re-applied deployment_events table: %v", err)
+	}
+
+	if deploymentEventTableCount != 1 {
+		t.Errorf(
+			"expected deployment_events table restored after reapply, got %d",
+			deploymentEventTableCount,
 		)
 	}
 

@@ -41,10 +41,12 @@ type agentTaskTestEnv struct {
 	clock             *testClock
 	tasks             *repository.AgentTaskRepository
 	deployments       *repository.DeploymentRepository
+	events            *repository.DeploymentEventRepository
 	projects          *repository.ProjectRepository
 	requests          *repository.DeploymentRequestRepository
 	deploymentService *service.DeploymentService
 	taskService       *service.AgentTaskService
+	stateService      *service.DeploymentStateService
 }
 
 func newAgentTaskTestEnv(t *testing.T) *agentTaskTestEnv {
@@ -60,6 +62,7 @@ func newAgentTaskTestEnv(t *testing.T) *agentTaskTestEnv {
 
 	tasks := repository.NewAgentTaskRepository(db)
 	deployments := repository.NewDeploymentRepository(db)
+	events := repository.NewDeploymentEventRepository(db)
 	projects := repository.NewProjectRepository(db)
 	requests := repository.NewDeploymentRequestRepository(db)
 
@@ -79,16 +82,26 @@ func newAgentTaskTestEnv(t *testing.T) *agentTaskTestEnv {
 		service.WithAgentTaskClock(clock.Now),
 	)
 
+	stateService := service.NewDeploymentStateService(
+		events,
+		deployments,
+		tasks,
+		projects,
+		service.WithDeploymentStateClock(clock.Now),
+	)
+
 	return &agentTaskTestEnv{
 		db:                db,
 		ctx:               ctx,
 		clock:             clock,
 		tasks:             tasks,
 		deployments:       deployments,
+		events:            events,
 		projects:          projects,
 		requests:          requests,
 		deploymentService: deploymentService,
 		taskService:       taskService,
+		stateService:      stateService,
 	}
 }
 
