@@ -65,6 +65,7 @@ func run() error {
 	projectRepo := repository.NewProjectRepository(db)
 	taskRepo := repository.NewAgentTaskRepository(db)
 	eventRepo := repository.NewDeploymentEventRepository(db)
+	logRepo := repository.NewDeploymentLogRepository(db)
 	taskService := service.NewAgentTaskService(
 		taskRepo,
 		deploymentRepo,
@@ -74,6 +75,12 @@ func run() error {
 		eventRepo,
 		deploymentRepo,
 		taskRepo,
+		projectRepo,
+	)
+	logService := service.NewDeploymentLogService(
+		logRepo,
+		taskRepo,
+		deploymentRepo,
 		projectRepo,
 	)
 
@@ -115,13 +122,14 @@ func run() error {
 
 	server := &http.Server{
 		Addr: addr,
-		Handler: router.NewWithDeploymentState(
+		Handler: router.NewWithObservability(
 			userService,
 			tokens,
 			pairingService,
 			nodeService,
 			taskService,
 			stateService,
+			logService,
 		),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,

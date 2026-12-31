@@ -321,6 +321,91 @@ func (r *DeploymentRepository) ListByProjectID(
 	return deployments, nil
 }
 
+// ListByProjectIDPaged returns at most limit deployments for projectID,
+// ordered by (created_at DESC, id DESC). The afterCreatedAt and afterID
+// parameters define the exclusive cursor: only rows strictly older than
+// the cursor are returned. Pass empty strings to start from the most
+// recent deployment.
+func (r *DeploymentRepository) ListByProjectIDPaged(
+	ctx context.Context,
+	projectID string,
+	afterCreatedAt string,
+	afterID string,
+	limit int,
+) ([]Deployment, error) {
+	var rows *sql.Rows
+	var err error
+
+	if afterCreatedAt == "" || afterID == "" {
+		rows, err = r.db.QueryContext(ctx, `
+			SELECT
+				id,
+				project_id,
+				image_tag,
+				kind,
+				state,
+				state_version,
+				replaces_deployment_id,
+				rollback_target_deployment_id,
+				error_message,
+				created_at,
+				started_at,
+				finished_at
+			FROM deployments
+			WHERE project_id = ?
+			ORDER BY created_at DESC, id DESC
+			LIMIT ?
+		`, projectID, limit)
+	} else {
+		// Keyset pagination: rows that are strictly older than the
+		// cursor, using (created_at DESC, id DESC) ordering.
+		rows, err = r.db.QueryContext(ctx, `
+			SELECT
+				id,
+				project_id,
+				image_tag,
+				kind,
+				state,
+				state_version,
+				replaces_deployment_id,
+				rollback_target_deployment_id,
+				error_message,
+				created_at,
+				started_at,
+				finished_at
+			FROM deployments
+			WHERE project_id = ?
+				AND (
+					created_at < ?
+					OR (created_at = ? AND id < ?)
+				)
+			ORDER BY created_at DESC, id DESC
+			LIMIT ?
+		`, projectID, afterCreatedAt, afterCreatedAt, afterID, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	deployments := make([]Deployment, 0, limit)
+
+	for rows.Next() {
+		record, err := scanDeployment(rows)
+		if err != nil {
+			return nil, err
+		}
+
+		deployments = append(deployments, *record)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return deployments, nil
+}
+
 // DeploymentTransitionParams describes a deployment state transition
 // applied by ApplyStateTransition. OccurredAt and ErrorMessage are
 // optional; when OccurredAt is empty SQLite CURRENT_TIMESTAMP is used

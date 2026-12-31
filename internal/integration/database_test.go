@@ -528,6 +528,22 @@ func TestMigrationRollback(t *testing.T) {
 		"deployment_events",
 	}
 
+	// Rollback migration 0008_deployment_logs.
+	if err := storage.MigrateDown(
+		ctx, db, migrations.Files,
+	); err != nil {
+		t.Fatalf(
+			"rollback deployment logs migration: %v", err,
+		)
+	}
+
+	if count := countTables("deployment_logs"); count != 0 {
+		t.Errorf(
+			"expected deployment_logs table removed after rolling back 0008, got %d",
+			count,
+		)
+	}
+
 	// Rollback migration 0007_deployment_events.
 	if err := storage.MigrateDown(
 		ctx, db, migrations.Files,
@@ -728,9 +744,11 @@ func TestMigrationRollback(t *testing.T) {
 		)
 	}
 
-	if count := countTables(allTables...); count != 9 {
+	// Now 10 tables: 9 original + deployment_logs.
+	allTablesWithLogs := append(allTables, "deployment_logs")
+	if count := countTables(allTablesWithLogs...); count != 10 {
 		t.Errorf(
-			"expected 9 tables after reapply, got %d",
+			"expected 10 tables after reapply, got %d",
 			count,
 		)
 	}
