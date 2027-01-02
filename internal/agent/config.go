@@ -16,6 +16,8 @@ const (
 	EnvPollInterval      = "DOCKSHIFT_AGENT_POLL_INTERVAL"
 	EnvHeartbeatInterval = "DOCKSHIFT_AGENT_HEARTBEAT_INTERVAL"
 	EnvRequestTimeout    = "DOCKSHIFT_AGENT_REQUEST_TIMEOUT"
+	EnvCaddyAdminURL     = "DOCKSHIFT_CADDY_ADMIN_URL"
+	EnvCaddyAdminToken   = "DOCKSHIFT_CADDY_ADMIN_TOKEN"
 
 	DefaultPollInterval      = 5 * time.Second
 	DefaultHeartbeatInterval = 30 * time.Second
@@ -51,6 +53,8 @@ type Config struct {
 	PollInterval      time.Duration
 	HeartbeatInterval time.Duration
 	RequestTimeout    time.Duration
+	CaddyAdminURL     string
+	CaddyAdminToken   string
 }
 
 // String returns a log-safe representation of the configuration. The
@@ -66,12 +70,14 @@ func (c Config) String() string {
 	}
 
 	return fmt.Sprintf(
-		"Config{ServerURL:%q, AgentToken:%q, PollInterval:%s, HeartbeatInterval:%s, RequestTimeout:%s}",
+		"Config{ServerURL:%q, AgentToken:%q, PollInterval:%s, HeartbeatInterval:%s, RequestTimeout:%s, CaddyAdminURL:%q, CaddyAdminToken:%q}",
 		serverURL,
 		"[REDACTED]",
 		c.PollInterval,
 		c.HeartbeatInterval,
 		c.RequestTimeout,
+		c.CaddyAdminURL,
+		"[REDACTED]",
 	)
 }
 
@@ -98,6 +104,8 @@ func LoadConfigFromEnv(getenv func(string) string) (Config, error) {
 		PollInterval:      DefaultPollInterval,
 		HeartbeatInterval: DefaultHeartbeatInterval,
 		RequestTimeout:    DefaultRequestTimeout,
+		CaddyAdminURL:     strings.TrimSpace(getenv(EnvCaddyAdminURL)),
+		CaddyAdminToken:   getenv(EnvCaddyAdminToken),
 	}
 
 	for _, field := range []struct {
@@ -162,6 +170,13 @@ func (c Config) Validate() error {
 				Field:  EnvAgentToken,
 				Reason: "must not contain whitespace or control characters",
 			}
+		}
+	}
+
+	if strings.TrimSpace(c.CaddyAdminURL) != "" {
+		parsed, err := url.Parse(strings.TrimSpace(c.CaddyAdminURL))
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || strings.TrimSpace(parsed.Hostname()) == "" || parsed.User != nil {
+			return &ConfigError{Field: EnvCaddyAdminURL, Reason: "must be an absolute http or https URL without credentials"}
 		}
 	}
 
