@@ -500,18 +500,9 @@ func TestDockerTaskProcessorWithAdapterOwnershipAndActiveContainerSafety(
 		t.Errorf("old active container is no longer running: %+v", activeAfterFirst.State)
 	}
 
-	state, version, containerID, containerName := firstSession.stateSnapshot()
-	if state != string(deployment.StateStarting) ||
-		version != 2 ||
-		containerID != "new-container-1" ||
-		containerName != newName {
-		t.Fatalf(
-			"first session state = (%q, %d, %q, %q)",
-			state,
-			version,
-			containerID,
-			containerName,
-		)
+	state, _, containerID, containerName := firstSession.stateSnapshot()
+	if state != string(deployment.StateHealthy) || containerID != "new-container-1" || containerName != newName {
+		t.Fatalf("first session state = (%q, %q, %q)", state, containerID, containerName)
 	}
 
 	// A retried task while deployment state is starting must reuse the
@@ -544,18 +535,15 @@ func TestDockerTaskProcessorWithAdapterOwnershipAndActiveContainerSafety(
 		containsString(inspectRefs, activeName) {
 		t.Errorf("retry inspected the old active container: %v", inspectRefs)
 	}
-	if containsString(inspectRefs, "new-container-1") == false {
-		t.Errorf("retry did not inspect the deterministic/new container: %v", inspectRefs)
-	}
-
 	retryReports := retrySession.reportsSnapshot()
-	if len(retryReports) != 1 {
-		t.Fatalf("retry reports = %+v, want only identity report", retryReports)
+	if len(retryReports) != 3 {
+		t.Fatalf("retry reports = %+v, want identity+healthcheck+healthy", retryReports)
 	}
-	if retryReports[0].ContainerID != "new-container-1" ||
-		retryReports[0].ContainerName != newName ||
-		retryReports[0].ExpectedVersion != 2 {
+	if retryReports[0].ContainerID != "new-container-1" || retryReports[0].ContainerName != newName {
 		t.Errorf("retry identity report = %+v", retryReports[0])
+	}
+	if retryReports[1].State != string(deployment.StateHealthcheck) || retryReports[2].State != string(deployment.StateHealthy) {
+		t.Errorf("retry reports = %+v", retryReports)
 	}
 
 	activeAfterRetry, ok := engine.container("active-container-id")

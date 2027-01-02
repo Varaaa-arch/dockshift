@@ -175,6 +175,17 @@ func (l *lazyDockerRuntime) StartContainer(
 	return runtime.StartContainer(ctx, containerRef)
 }
 
+func (l *lazyDockerRuntime) InspectContainer(
+	ctx context.Context,
+	containerRef string,
+) (docker.ContainerInfo, error) {
+	runtime, err := l.get(ctx)
+	if err != nil {
+		return docker.ContainerInfo{}, err
+	}
+	return runtime.InspectContainer(ctx, containerRef)
+}
+
 func (l *lazyDockerRuntime) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()

@@ -1300,3 +1300,78 @@ func TestDeploymentRepositoryIdentityConflict(t *testing.T) {
 		t.Errorf("conflicting repository update mutated deployment: %+v", stored)
 	}
 }
+
+func TestProjectServiceHealthcheckConfigPersistenceAndLegacyCompatibility(t *testing.T) {
+	db := setupDatabase(t)
+	ctx := context.Background()
+	createTestNode(t, db, "node-1")
+	projectRepo := repository.NewProjectRepository(db)
+	projectService := service.NewProjectService(projectRepo)
+
+	// explicit disabled healthcheck
+	disabled := validContainerConfigProject("project-hc-disabled", "node-1", "hc-disabled")
+	disabled.HealthcheckJSON = `{"enabled":false,"type":"","timeout_seconds":0,"interval_seconds":0,"failure_threshold":0,"http_path":"","http_port":0,"http_expected_status":0,"tcp_port":0}`
+	if err := projectService.Create(ctx, disabled); err != nil {
+		t.Fatalf("Create(disabled): %v", err)
+	}
+	stored, err := projectService.FindByID(ctx, disabled.ID)
+	if err != nil {
+		t.Fatalf("FindByID: %v", err)
+	}
+	hc, err := containerconfig.ParseHealthcheckJSON(stored.HealthcheckJSON)
+	if err != nil {
+		t.Fatalf("ParseHealthcheckJSON: %v", err)
+	}
+	if hc.Enabled {
+		t.Fatalf("expected disabled, got %+v", hc)
+	}
+
+	// explicit TCP healthcheck
+	tcp := validContainerConfigProject("project-hc-tcp", "node-1", "hc-tcp")
+	tcp.HealthcheckJSON = `{"enabled":true,"type":"tcp","timeout_seconds":5,"interval_seconds":2,"failure_threshold":4,"http_path":"","http_port":0,"http_expected_status":0,"tcp_port":5432}`
+	if err := projectService.Create(ctx, tcp); err != nil {
+		t.Fatalf("Create(tcp): %v", err)
+	}
+	stored, err = projectService.FindByID(ctx, tcp.ID)
+	if err != nil {
+		t.Fatalf("FindByID tcp: %v", err)
+	}
+	hc, err = containerconfig.ParseHealthcheckJSON(stored.HealthcheckJSON)
+	if err != nil {
+		t.Fatalf("ParseHealthcheckJSON tcp: %v", err)
+	}
+	if hc.Type != containerconfig.HealthcheckTypeTCP || hc.TCPPort != 5432 || hc.FailureThreshold != 4 {
+		t.Fatalf("unexpected tcp hc: %+v", hc)
+	}
+
+	// invalid healthcheck JSON rejected
+	bad := validContainerConfigProject("project-hc-bad", "node-1", "hc-bad")
+	bad.HealthcheckJSON = `{"enabled":true,"type":"http","timeout_seconds":1,"interval_seconds":1,"failure_threshold":1,"http_path":"missing-slash","http_port":80,"http_expected_status":200,"tcp_port":0}`
+	err = projectService.Create(ctx, bad)
+	if err == nil {
+		t.Fatal("expected invalid healthcheck error")
+	}
+	if !errors.Is(err, service.ErrInvalidHealthcheck) {
+		t.Fatalf("error = %v, want ErrInvalidHealthcheck", err)
+	}
+
+	// legacy project without healthcheck_json remains valid and derives config
+	legacy := validContainerConfigProject("project-hc-legacy", "node-1", "hc-legacy")
+	legacy.HealthcheckJSON = ""
+	legacy.HealthcheckPath = "/health"
+	legacy.HealthcheckTimeoutSec = 30
+	if err := projectService.Create(ctx, legacy); err != nil {
+		t.Fatalf("Create(legacy): %v", err)
+	}
+	stored, err = projectService.FindByID(ctx, legacy.ID)
+	if err != nil {
+		t.Fatalf("FindByID legacy: %v", err)
+	}
+	resolved, err := containerconfig.ResolveProjectHealthcheck(stored.HealthcheckJSON, stored.HealthcheckPath, stored.HealthcheckTimeoutSec, stored.ContainerPort)
+	if err != nil {
+		t.Fatalf("ResolveProjectHealthcheck: %v", err)
+	}
+	if !resolved.Enabled || resolved.Type != containerconfig.HealthcheckTypeHTTP || resolved.HTTPPort != stored.ContainerPort {
+		t.Fatalf("unexpected resolved legacy: %+v", resolved)
+	}
+}

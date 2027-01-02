@@ -528,6 +528,54 @@ func TestMigrationRollback(t *testing.T) {
 		"deployment_events",
 	}
 
+	// Rollback migration 0011_deployment_healthy_state.
+	if err := storage.MigrateDown(
+		ctx, db, migrations.Files,
+	); err != nil {
+		t.Fatalf("rollback healthy state migration: %v", err)
+	}
+
+	var versionAfter0011Down int
+	if err := db.QueryRowContext(ctx, `
+		SELECT COALESCE(MAX(version), 0) FROM schema_migrations
+	`).Scan(&versionAfter0011Down); err != nil {
+		t.Fatalf("read version after down 0011: %v", err)
+	}
+	if versionAfter0011Down != 10 {
+		t.Errorf("version after down 0011 = %d, want 10", versionAfter0011Down)
+	}
+
+	// Rollback migration 0010_health_check_configuration.
+	if err := storage.MigrateDown(
+		ctx, db, migrations.Files,
+	); err != nil {
+		t.Fatalf(
+			"rollback health check configuration migration: %v", err,
+		)
+	}
+
+	var versionAfter0010Down int
+	if err := db.QueryRowContext(ctx, `
+		SELECT COALESCE(MAX(version), 0) FROM schema_migrations
+	`).Scan(&versionAfter0010Down); err != nil {
+		t.Fatalf("read version after down 0010: %v", err)
+	}
+	if versionAfter0010Down != 9 {
+		t.Errorf("version after down 0010 = %d, want 9", versionAfter0010Down)
+	}
+
+	var healthcheckColumn int
+	if err := db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM pragma_table_info('projects')
+		WHERE name = 'healthcheck_json'
+	`).Scan(&healthcheckColumn); err != nil {
+		t.Fatalf("check projects.healthcheck_json after down: %v", err)
+	}
+	if healthcheckColumn != 0 {
+		t.Errorf("expected projects.healthcheck_json removed after rolling back 0010, got %d", healthcheckColumn)
+	}
+
 	// Rollback migration 0009_container_configuration.
 	if err := storage.MigrateDown(
 		ctx, db, migrations.Files,

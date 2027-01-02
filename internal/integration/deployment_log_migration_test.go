@@ -264,7 +264,15 @@ func TestDeploymentLogMigrationDownAndReapply(t *testing.T) {
 		t.Fatalf("insert log entry: %v", err)
 	}
 
-	// Roll back migration 0009 first, then 0008.
+	// Roll back migration 0011 first, then 0010, 0009 and 0008.
+	if err := storage.MigrateDown(ctx, db, migrations.Files); err != nil {
+		t.Fatalf("migrate down 0011: %v", err)
+	}
+
+	if err := storage.MigrateDown(ctx, db, migrations.Files); err != nil {
+		t.Fatalf("migrate down 0010: %v", err)
+	}
+
 	if err := storage.MigrateDown(ctx, db, migrations.Files); err != nil {
 		t.Fatalf("migrate down 0009: %v", err)
 	}
@@ -327,8 +335,8 @@ func TestDeploymentLogMigrationDownAndReapply(t *testing.T) {
 	`).Scan(&latestVersion); err != nil {
 		t.Fatalf("read version after reapply: %v", err)
 	}
-	if latestVersion != 9 {
-		t.Errorf("version after reapply = %d, want 9", latestVersion)
+	if latestVersion != 11 {
+		t.Errorf("version after reapply = %d, want 11", latestVersion)
 	}
 
 	// Table is empty after reapply (down migration drops all data).

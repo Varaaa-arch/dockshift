@@ -854,8 +854,8 @@ func (r *AgentTaskRepository) RenewLease(
 
 // Complete marks a validly leased task as completed and clears its lease
 // credential. The lease must still be active and unexpired, and the
-// deployment must already be active: a task cannot be completed while its
-// deployment is still queued or otherwise in progress.
+// deployment must already be healthy or active: a task cannot be completed
+// while its deployment is still queued or otherwise in progress.
 func (r *AgentTaskRepository) Complete(
 	ctx context.Context,
 	taskID string,
@@ -959,13 +959,13 @@ func (r *AgentTaskRepository) finishLease(
 
 		switch nextStatus {
 		case task.StatusCompleted:
-			if deploymentRecord.State != deployment.StateActive {
+			if deploymentRecord.State != deployment.StateActive && deploymentRecord.State != deployment.StateHealthy {
 				return &TaskDeploymentStateError{
 					Operation:    "complete",
 					TaskID:       taskID,
 					DeploymentID: deploymentRecord.ID,
 					State:        deploymentRecord.State,
-					Required:     deployment.StateActive,
+					Required:     deployment.StateHealthy,
 				}
 			}
 		case task.StatusFailed:

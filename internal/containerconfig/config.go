@@ -29,8 +29,20 @@ const (
 	// MaxMemoryLimitBytes bounds a container's memory limit to 1 TiB.
 	MaxMemoryLimitBytes int64 = 1 << 40
 
+	// HealthcheckTypeHTTP probes an HTTP endpoint.
+	HealthcheckTypeHTTP = "http"
+	// HealthcheckTypeTCP probes a TCP port.
+	HealthcheckTypeTCP = "tcp"
+
+	// Defaults derived for legacy projects that only have the original
+	// healthcheck_path and healthcheck_timeout_sec columns.
+	DefaultHealthcheckIntervalSeconds    = 10
+	DefaultHealthcheckFailureThreshold   = 3
+	DefaultHealthcheckHTTPExpectedStatus = 200
+
 	maxImageReferenceLength = 512
 	maxIdentityFieldLength  = 64
+	maxHTTPHealthcheckPath  = 2048
 )
 
 var (
@@ -99,6 +111,23 @@ type VolumeMapping struct {
 	ReadOnly bool   `json:"read_only"`
 }
 
+// Healthcheck describes the validated health check configuration for a
+// project/deployment. When Enabled is false the remaining fields are
+// ignored and no health check is scheduled. TimeoutSeconds,
+// IntervalSeconds, and FailureThreshold are in seconds, seconds, and
+// consecutive failures respectively.
+type Healthcheck struct {
+	Enabled            bool   `json:"enabled"`
+	Type               string `json:"type"`
+	TimeoutSeconds     int    `json:"timeout_seconds"`
+	IntervalSeconds    int    `json:"interval_seconds"`
+	FailureThreshold   int    `json:"failure_threshold"`
+	HTTPPath           string `json:"http_path"`
+	HTTPPort           int    `json:"http_port"`
+	HTTPExpectedStatus int    `json:"http_expected_status"`
+	TCPPort            int    `json:"tcp_port"`
+}
+
 // Config is the complete container configuration for a deployment
 // execution. ImageTag is supplied separately by the deployment task.
 type Config struct {
@@ -108,19 +137,22 @@ type Config struct {
 	Volumes          []VolumeMapping `json:"volumes"`
 	CPULimitNano     int64           `json:"cpu_limit_nano"`
 	MemoryLimitBytes int64           `json:"memory_limit_bytes"`
+	Healthcheck      Healthcheck     `json:"healthcheck"`
 }
 
 // String renders a log-safe representation; environment values are
 // redacted.
 func (c Config) String() string {
 	return fmt.Sprintf(
-		"Config{ImageRepo:%q, Env:[REDACTED:%d], Ports:%d, Volumes:%d, CPULimitNano:%d, MemoryLimitBytes:%d}",
+		"Config{ImageRepo:%q, Env:[REDACTED:%d], Ports:%d, Volumes:%d, CPULimitNano:%d, MemoryLimitBytes:%d, Healthcheck:{Enabled:%t, Type:%q}}",
 		c.ImageRepo,
 		len(c.Env),
 		len(c.Ports),
 		len(c.Volumes),
 		c.CPULimitNano,
 		c.MemoryLimitBytes,
+		c.Healthcheck.Enabled,
+		c.Healthcheck.Type,
 	)
 }
 
@@ -153,7 +185,74 @@ func ValidateConfig(config Config) error {
 	if err := ValidateVolumes(config.Volumes); err != nil {
 		return err
 	}
-	return ValidateLimits(config.CPULimitNano, config.MemoryLimitBytes)
+	if err := ValidateLimits(config.CPULimitNano, config.MemoryLimitBytes); err != nil {
+		return err
+	}
+	return ValidateHealthcheck(config.Healthcheck)
+}
+
+// ValidateHealthcheck validates a health check configuration. A disabled
+// health check is always valid and all other fields are ignored. An
+// enabled health check requires a supported type, positive timings and
+// failure threshold, and the fields required by that probe type.
+func ValidateHealthcheck(healthcheck Healthcheck) error {
+	if !healthcheck.Enabled {
+		return nil
+	}
+
+	switch healthcheck.Type {
+	case HealthcheckTypeHTTP, HealthcheckTypeTCP:
+	case "":
+		return invalid("healthcheck.type", "is required")
+	default:
+		return invalid("healthcheck.type", "must be http or tcp")
+	}
+
+	if healthcheck.TimeoutSeconds < 1 {
+		return invalid("healthcheck.timeout_seconds", "must be positive")
+	}
+	if healthcheck.IntervalSeconds < 1 {
+		return invalid("healthcheck.interval_seconds", "must be positive")
+	}
+	if healthcheck.FailureThreshold < 1 {
+		return invalid("healthcheck.failure_threshold", "must be positive")
+	}
+
+	switch healthcheck.Type {
+	case HealthcheckTypeHTTP:
+		if healthcheck.HTTPPath == "" {
+			return invalid("healthcheck.http_path", "is required")
+		}
+		if !strings.HasPrefix(healthcheck.HTTPPath, "/") {
+			return invalid("healthcheck.http_path", "must start with /")
+		}
+		if len(healthcheck.HTTPPath) > maxHTTPHealthcheckPath {
+			return invalid("healthcheck.http_path", "is too long")
+		}
+		if strings.TrimSpace(healthcheck.HTTPPath) != healthcheck.HTTPPath {
+			return invalid("healthcheck.http_path", "contains invalid characters")
+		}
+		for i := 0; i < len(healthcheck.HTTPPath); i++ {
+			if healthcheck.HTTPPath[i] <= ' ' || healthcheck.HTTPPath[i] == 0x7f {
+				return invalid("healthcheck.http_path", "contains invalid characters")
+			}
+		}
+		if healthcheck.HTTPPort < 1 || healthcheck.HTTPPort > 65535 {
+			return invalid("healthcheck.http_port", "must be between 1 and 65535")
+		}
+		if healthcheck.HTTPExpectedStatus < 100 ||
+			healthcheck.HTTPExpectedStatus > 599 {
+			return invalid(
+				"healthcheck.http_expected_status",
+				"must be between 100 and 599",
+			)
+		}
+	case HealthcheckTypeTCP:
+		if healthcheck.TCPPort < 1 || healthcheck.TCPPort > 65535 {
+			return invalid("healthcheck.tcp_port", "must be between 1 and 65535")
+		}
+	}
+	return nil
 }
 
 // ValidateEnv validates environment variable keys and values. Error
@@ -526,6 +625,74 @@ func MarshalVolumesJSON(volumes []VolumeMapping) (string, error) {
 		return "", invalid("volumes_json", "could not be encoded")
 	}
 	return string(data), nil
+}
+
+// ParseHealthcheckJSON parses and validates a projects.healthcheck_json
+// value. An empty string or null represents a disabled health check.
+func ParseHealthcheckJSON(raw string) (Healthcheck, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return Healthcheck{}, nil
+	}
+	var healthcheck Healthcheck
+	if err := decodeStrictJSON(trimmed, &healthcheck); err != nil {
+		return Healthcheck{}, invalid(
+			"healthcheck_json",
+			"must be a JSON object describing health check configuration",
+		)
+	}
+	if err := ValidateHealthcheck(healthcheck); err != nil {
+		return Healthcheck{}, err
+	}
+	return healthcheck, nil
+}
+
+// MarshalHealthcheckJSON encodes a health check configuration as canonical
+// JSON. Disabled configurations are still encoded explicitly.
+func MarshalHealthcheckJSON(healthcheck Healthcheck) (string, error) {
+	if err := ValidateHealthcheck(healthcheck); err != nil {
+		return "", err
+	}
+	data, err := json.Marshal(healthcheck)
+	if err != nil {
+		return "", invalid("healthcheck_json", "could not be encoded")
+	}
+	return string(data), nil
+}
+
+// ResolveProjectHealthcheck resolves the effective health check
+// configuration for a stored project. A non-empty healthcheck_json is
+// authoritative. Legacy projects with an empty healthcheck_json derive an
+// enabled HTTP health check from healthcheck_path, healthcheck_timeout_sec,
+// and container_port using conservative interval/retry/status defaults. A
+// project with no explicit and no legacy health check fields resolves to a
+// disabled health check.
+func ResolveProjectHealthcheck(
+	rawJSON string,
+	legacyPath string,
+	legacyTimeoutSec int,
+	legacyContainerPort int,
+) (Healthcheck, error) {
+	if strings.TrimSpace(rawJSON) != "" {
+		return ParseHealthcheckJSON(rawJSON)
+	}
+	if strings.TrimSpace(legacyPath) == "" && legacyTimeoutSec == 0 {
+		return Healthcheck{}, nil
+	}
+	healthcheck := Healthcheck{
+		Enabled:            true,
+		Type:               HealthcheckTypeHTTP,
+		TimeoutSeconds:     legacyTimeoutSec,
+		IntervalSeconds:    DefaultHealthcheckIntervalSeconds,
+		FailureThreshold:   DefaultHealthcheckFailureThreshold,
+		HTTPPath:           legacyPath,
+		HTTPPort:           legacyContainerPort,
+		HTTPExpectedStatus: DefaultHealthcheckHTTPExpectedStatus,
+	}
+	if err := ValidateHealthcheck(healthcheck); err != nil {
+		return Healthcheck{}, err
+	}
+	return healthcheck, nil
 }
 
 func decodeStrictJSON(raw string, destination any) error {

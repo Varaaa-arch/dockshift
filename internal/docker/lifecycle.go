@@ -299,6 +299,12 @@ func reuseOrRejectCreate(
 	}, nil
 }
 
+// HostPortBinding is a published host port binding for a container port.
+type HostPortBinding struct {
+	HostIP   string
+	HostPort string
+}
+
 // ContainerInfo is a sanitized view of an owned container. It deliberately
 // excludes container environment variables and other configuration that
 // may contain secrets.
@@ -316,6 +322,13 @@ type ContainerInfo struct {
 	Labels       map[string]string
 	Identity     ContainerIdentity
 	Owned        bool
+	// NetworkIPs contains container network IP addresses keyed by network
+	// name. Only non-empty addresses are included.
+	NetworkIPs map[string]string
+	// PublishedPorts contains host port bindings keyed by container port
+	// (e.g. "80/tcp"). It is used only for probe target fallback when a
+	// container network IP is unavailable.
+	PublishedPorts map[string][]HostPortBinding
 
 	tty bool
 }
@@ -577,21 +590,60 @@ func containerInfoFromInspect(
 		tty = inspect.Config.Tty
 	}
 
+	networkIPs := map[string]string(nil)
+	publishedPorts := map[string][]HostPortBinding(nil)
+	if inspect.NetworkSettings != nil {
+		if len(inspect.NetworkSettings.Networks) > 0 {
+			networkIPs = make(map[string]string, len(inspect.NetworkSettings.Networks))
+			for networkName, endpoint := range inspect.NetworkSettings.Networks {
+				if endpoint.IPAddress.IsValid() {
+					networkIPs[networkName] = endpoint.IPAddress.String()
+					continue
+				}
+				// Some API responses may expose only the legacy string field
+				// through unmarshaling behavior; IPAddress is the typed field.
+			}
+		}
+		if len(inspect.NetworkSettings.Ports) > 0 {
+			publishedPorts = make(map[string][]HostPortBinding, len(inspect.NetworkSettings.Ports))
+			for port, bindings := range inspect.NetworkSettings.Ports {
+				if len(bindings) == 0 {
+					continue
+				}
+				out := make([]HostPortBinding, 0, len(bindings))
+				for _, binding := range bindings {
+					if strings.TrimSpace(binding.HostPort) == "" {
+						continue
+					}
+					out = append(out, HostPortBinding{
+						HostIP:   binding.HostIP.String(),
+						HostPort: binding.HostPort,
+					})
+				}
+				if len(out) > 0 {
+					publishedPorts[port.String()] = out
+				}
+			}
+		}
+	}
+
 	return ContainerInfo{
-		ID:           inspect.ID,
-		Name:         name,
-		Image:        image,
-		State:        state,
-		Running:      running,
-		Paused:       paused,
-		Restarting:   restarting,
-		ExitCode:     exitCode,
-		RestartCount: inspect.RestartCount,
-		Health:       health,
-		Labels:       labels,
-		Identity:     identity,
-		Owned:        owned,
-		tty:          tty,
+		ID:             inspect.ID,
+		Name:           name,
+		Image:          image,
+		State:          state,
+		Running:        running,
+		Paused:         paused,
+		Restarting:     restarting,
+		ExitCode:       exitCode,
+		RestartCount:   inspect.RestartCount,
+		Health:         health,
+		Labels:         labels,
+		Identity:       identity,
+		Owned:          owned,
+		NetworkIPs:     networkIPs,
+		PublishedPorts: publishedPorts,
+		tty:            tty,
 	}
 }
 

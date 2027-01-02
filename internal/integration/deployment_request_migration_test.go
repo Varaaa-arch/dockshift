@@ -354,6 +354,22 @@ func TestDeploymentRequestsMigrationFreshSchemaAndDown(t *testing.T) {
 		db,
 		migrations.Files,
 	); err != nil {
+		t.Fatalf("migrate down 0011: %v", err)
+	}
+
+	if err := storage.MigrateDown(
+		ctx,
+		db,
+		migrations.Files,
+	); err != nil {
+		t.Fatalf("migrate down 0010: %v", err)
+	}
+
+	if err := storage.MigrateDown(
+		ctx,
+		db,
+		migrations.Files,
+	); err != nil {
 		t.Fatalf("migrate down 0009: %v", err)
 	}
 
@@ -595,8 +611,8 @@ func TestDeploymentRequestsMigrationExistingDatabaseUpDown(t *testing.T) {
 		t.Fatalf("read latest migration version: %v", err)
 	}
 
-	if latestVersion != 9 {
-		t.Errorf("latest migration version = %d, want 9", latestVersion)
+	if latestVersion != 11 {
+		t.Errorf("latest migration version = %d, want 11", latestVersion)
 	}
 
 	verifyExistingLifecycleData := func(t *testing.T) {
@@ -723,6 +739,22 @@ func TestDeploymentRequestsMigrationExistingDatabaseUpDown(t *testing.T) {
 	if gotRequest.ID != "request-existing" ||
 		gotRequest.RequestHash != requestHash {
 		t.Errorf("unexpected request after migration: %+v", gotRequest)
+	}
+
+	if err := storage.MigrateDown(
+		ctx,
+		db,
+		migrations.Files,
+	); err != nil {
+		t.Fatalf("migrate down 0011 on existing database: %v", err)
+	}
+
+	if err := storage.MigrateDown(
+		ctx,
+		db,
+		migrations.Files,
+	); err != nil {
+		t.Fatalf("migrate down 0010 on existing database: %v", err)
 	}
 
 	if err := storage.MigrateDown(

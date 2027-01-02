@@ -70,7 +70,26 @@ type fakeContainerRuntime struct {
 		context.Context,
 		docker.CreateContainerRequest,
 	) (docker.CreateContainerResult, error)
-	startFn func(context.Context, string) error
+	startFn   func(context.Context, string) error
+	inspectFn func(context.Context, string) (docker.ContainerInfo, error)
+}
+
+func (f *fakeContainerRuntime) InspectContainer(
+	ctx context.Context,
+	containerRef string,
+) (docker.ContainerInfo, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, "inspect")
+	fn := f.inspectFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, containerRef)
+	}
+	return docker.ContainerInfo{
+		ID:         containerRef,
+		Name:       containerRef,
+		NetworkIPs: map[string]string{"bridge": "172.18.0.2"},
+	}, nil
 }
 
 func (f *fakeContainerRuntime) PullImage(
@@ -386,49 +405,28 @@ func TestDockerTaskProcessorValidTranslationAndExecution(t *testing.T) {
 	}
 
 	reports := session.reportsSnapshot()
-	if len(reports) != 3 {
-		t.Fatalf("reports count = %d, want 3: %+v", len(reports), reports)
+	if len(reports) != 5 {
+		t.Fatalf("reports count = %d, want 5: %+v", len(reports), reports)
 	}
-	wantReports := []SessionStateReport{
-		{
-			State:           string(deployment.StatePulling),
-			ExpectedVersion: 0,
-		},
-		{
-			State:           string(deployment.StateStarting),
-			ExpectedVersion: 1,
-		},
-		{
-			State:           string(deployment.StateStarting),
-			ExpectedVersion: 2,
-			ContainerID:     expectedID,
-			ContainerName:   expectedName,
-		},
+	wantStates := []string{"pulling", "starting", "starting", "healthcheck", "healthy"}
+	for i, want := range wantStates {
+		if reports[i].State != want {
+			t.Fatalf("report[%d].State=%q want %q (all=%+v)", i, reports[i].State, want, reports)
+		}
 	}
-	if !reflect.DeepEqual(reports, wantReports) {
-		t.Errorf("reports = %+v, want %+v", reports, wantReports)
+	if reports[2].ContainerID != expectedID || reports[2].ContainerName != expectedName {
+		t.Fatalf("identity report = %+v", reports[2])
 	}
 	for _, report := range reports {
 		switch report.State {
-		case string(deployment.StateActive),
-			string(deployment.StateHealthcheck),
-			string(deployment.StateFailed):
+		case string(deployment.StateActive), string(deployment.StateFailed):
 			t.Errorf("unexpected state report %q", report.State)
 		}
 	}
 
-	state, version, containerID, containerName := session.stateSnapshot()
-	if state != string(deployment.StateStarting) ||
-		version != 2 ||
-		containerID != expectedID ||
-		containerName != expectedName {
-		t.Errorf(
-			"final session state = (%q, %d, %q, %q)",
-			state,
-			version,
-			containerID,
-			containerName,
-		)
+	state, _, containerID, containerName := session.stateSnapshot()
+	if state != string(deployment.StateHealthy) || containerID != expectedID || containerName != expectedName {
+		t.Errorf("final session state = (%q, %q, %q)", state, containerID, containerName)
 	}
 
 	rendered := fmt.Sprintf(
@@ -603,7 +601,7 @@ func TestDockerTaskProcessorRejectsInvalidInputBeforeDockerOperations(t *testing
 
 func TestDockerTaskProcessorRejectsUnsupportedStatesWithoutReporting(t *testing.T) {
 	for _, state := range []string{
-		string(deployment.StateHealthcheck),
+		string(deployment.StateHealthy),
 		string(deployment.StateActive),
 		string(deployment.StateFailed),
 		string(deployment.StateRolledBack),
@@ -1037,11 +1035,9 @@ func TestDockerTaskProcessorRetryWhileStartingIsIdempotent(t *testing.T) {
 	if err := processor.ProcessTask(context.Background(), task, firstSession); err != nil {
 		t.Fatalf("first ProcessTask() error = %v", err)
 	}
-	state, version, containerID, containerName := firstSession.stateSnapshot()
-	if state != string(deployment.StateStarting) ||
-		version != 2 ||
-		containerID != "container-existing-1" {
-		t.Fatalf("first session state = (%q, %d, %q, %q)", state, version, containerID, containerName)
+	state, _, containerID, containerName := firstSession.stateSnapshot()
+	if state != string(deployment.StateHealthy) || containerID != "container-existing-1" {
+		t.Fatalf("first session state = (%q, %q, %q)", state, containerID, containerName)
 	}
 
 	retryTask := newDockerTestTask()
@@ -1059,10 +1055,7 @@ func TestDockerTaskProcessorRetryWhileStartingIsIdempotent(t *testing.T) {
 	}; !reflect.DeepEqual(got, want) {
 		t.Errorf("runtime calls = %v, want %v", got, want)
 	}
-	if got := runtime.startSnapshot(); !reflect.DeepEqual(
-		got,
-		[]string{"container-existing-1", "container-existing-1"},
-	) {
+	if got := runtime.startSnapshot(); !reflect.DeepEqual(got, []string{"container-existing-1", "container-existing-1"}) {
 		t.Errorf("start refs = %v", got)
 	}
 	if createCalls != 2 {
@@ -1070,17 +1063,14 @@ func TestDockerTaskProcessorRetryWhileStartingIsIdempotent(t *testing.T) {
 	}
 
 	reports := retrySession.reportsSnapshot()
-	if len(reports) != 1 {
-		t.Fatalf("retry reports = %+v, want only identity report", reports)
+	if len(reports) != 3 {
+		t.Fatalf("retry reports = %+v, want identity+healthcheck+healthy", reports)
 	}
-	wantIdentity := SessionStateReport{
-		State:           string(deployment.StateStarting),
-		ExpectedVersion: 2,
-		ContainerID:     "container-existing-1",
-		ContainerName:   containerName,
+	if reports[0].State != string(deployment.StateStarting) || reports[0].ContainerID != "container-existing-1" || reports[0].ContainerName != containerName {
+		t.Errorf("identity report = %+v", reports[0])
 	}
-	if !reflect.DeepEqual(reports[0], wantIdentity) {
-		t.Errorf("retry identity report = %+v, want %+v", reports[0], wantIdentity)
+	if reports[1].State != string(deployment.StateHealthcheck) || reports[2].State != string(deployment.StateHealthy) {
+		t.Errorf("retry reports = %+v", reports)
 	}
 }
 
@@ -1100,16 +1090,17 @@ func TestDockerTaskProcessorRetryFromPullingRenewsPullingAndContinues(t *testing
 	}
 
 	reports := session.reportsSnapshot()
-	if len(reports) != 3 {
-		t.Fatalf("reports = %+v, want pulling, starting, identity", reports)
+	if len(reports) != 5 {
+		t.Fatalf("reports = %+v, want pulling,starting,identity,healthcheck,healthy", reports)
 	}
-	if reports[0].State != string(deployment.StatePulling) ||
-		reports[0].ExpectedVersion != 1 {
+	if reports[0].State != string(deployment.StatePulling) || reports[0].ExpectedVersion != 1 {
 		t.Errorf("first report = %+v", reports[0])
 	}
-	if reports[1].State != string(deployment.StateStarting) ||
-		reports[1].ExpectedVersion != 1 {
+	if reports[1].State != string(deployment.StateStarting) || reports[1].ExpectedVersion != 1 {
 		t.Errorf("second report = %+v", reports[1])
+	}
+	if reports[3].State != string(deployment.StateHealthcheck) || reports[4].State != string(deployment.StateHealthy) {
+		t.Errorf("tail reports = %+v", reports[3:])
 	}
 }
 

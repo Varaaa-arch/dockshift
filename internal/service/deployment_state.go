@@ -577,6 +577,22 @@ func (s *DeploymentStateService) ReportState(
 					return err
 				}
 
+			case deployment.StateHealthy:
+				// Healthy is a final health-check result: the new
+				// container passed readiness checks but has NOT been
+				// activated/cut over to production traffic. The task is
+				// completed to avoid orphan leases; cutover remains a
+				// later phase.
+				if _, err := tasksTx.Complete(
+					ctx,
+					taskID,
+					nodeID,
+					input.LeaseToken,
+					now,
+				); err != nil {
+					return err
+				}
+
 			case deployment.StateActive:
 				if err := applyActiveCutoverTx(
 					ctx,
@@ -655,6 +671,7 @@ func validateAgentReportState(
 	case deployment.StatePulling,
 		deployment.StateStarting,
 		deployment.StateHealthcheck,
+		deployment.StateHealthy,
 		deployment.StateActive,
 		deployment.StateFailed:
 		return nil
@@ -762,7 +779,7 @@ func applySameStateReportEffectsTx(
 			now,
 		)
 		return err
-	case deployment.StateActive:
+	case deployment.StateHealthy, deployment.StateActive:
 		_, err := tasks.Complete(
 			ctx,
 			taskID,

@@ -23,8 +23,8 @@ var ErrTaskProcessorNotConfigured = errors.New(
 
 // ContainerRuntime is the narrow Docker operation boundary used by
 // DockerTaskProcessor. It deliberately exposes no stop, remove, or
-// cleanup operation: Phase 4.3 container configuration and execution
-// must never stop or remove an existing active container.
+// cleanup operation: deployment execution and health checks must never
+// stop or remove an existing active container.
 type ContainerRuntime interface {
 	PullImage(ctx context.Context, request docker.PullImageRequest) error
 	CreateContainer(
@@ -32,19 +32,19 @@ type ContainerRuntime interface {
 		request docker.CreateContainerRequest,
 	) (docker.CreateContainerResult, error)
 	StartContainer(ctx context.Context, containerRef string) error
+	InspectContainer(ctx context.Context, containerRef string) (docker.ContainerInfo, error)
 }
 
 var _ ContainerRuntime = (*docker.Adapter)(nil)
 
 // DockerTaskProcessor validates a claimed deployment task, translates
 // the configured project container settings into a Docker create
-// request, and executes pull -> create -> report starting -> start ->
-// report container identity.
+// request, and executes pull -> create -> start -> healthcheck ->
+// healthy/failed.
 //
-// Phase 4.3 does not perform health checks, Caddy routing, or atomic
-// cutover. It therefore never reports the deployment as healthcheck or
-// active; after a successful start the deployment remains starting with
-// its Docker identity persisted and its lease renewed.
+// It never performs Caddy routing, traffic switching, cutover, or
+// old-container cleanup. A healthy result means the new container is
+// ready, not that it is active production.
 type DockerTaskProcessor struct {
 	runtime ContainerRuntime
 	logger  *log.Logger
@@ -85,8 +85,8 @@ func NewDockerTaskProcessor(
 	return processor, nil
 }
 
-// ProcessTask executes the Phase 4.3 container configuration flow for a
-// single claimed task. All validation happens before the first Docker
+// ProcessTask executes the container configuration and health-check flow
+// for a single claimed task. All validation happens before the first Docker
 // operation. Environment values are treated as secrets and are never
 // included in logs or returned errors.
 func (p *DockerTaskProcessor) ProcessTask(
@@ -111,10 +111,11 @@ func (p *DockerTaskProcessor) ProcessTask(
 	switch deploymentState {
 	case deployment.StateQueued,
 		deployment.StatePulling,
-		deployment.StateStarting:
+		deployment.StateStarting,
+		deployment.StateHealthcheck:
 	default:
 		return fmt.Errorf(
-			"task deployment state %q is not executable by Phase 4.3",
+			"task deployment state %q is not executable",
 			deploymentState,
 		)
 	}
@@ -130,97 +131,134 @@ func (p *DockerTaskProcessor) ProcessTask(
 	if err != nil {
 		return p.failTask(ctx, task, session, version, secrets, err)
 	}
-	if err := docker.ValidatePullImageRequest(docker.PullImageRequest{
-		Image: image,
-	}); err != nil {
+	if err := docker.ValidatePullImageRequest(docker.PullImageRequest{Image: image}); err != nil {
 		return p.failTask(ctx, task, session, version, secrets, err)
 	}
 	if err := docker.ValidateCreateContainerRequest(createRequest); err != nil {
 		return p.failTask(ctx, task, session, version, secrets, err)
 	}
 
-	if deploymentState != deployment.StateStarting {
-		result, err := session.ReportState(ctx, SessionStateReport{
-			State:           string(deployment.StatePulling),
-			ExpectedVersion: version,
-		})
+	containerID := ""
+	containerName := expectedName
+
+	// Resume path: if already in healthcheck, skip create/start and only run
+	// health checks against the deterministic container identity.
+	if deploymentState == deployment.StateHealthcheck {
+		info, inspectErr := p.runtime.InspectContainer(ctx, expectedName)
+		if inspectErr != nil {
+			return p.failTask(ctx, task, session, version, secrets, fmt.Errorf("inspect container for healthcheck resume: %w", inspectErr))
+		}
+		if info.ID == "" || info.Name == "" {
+			return p.failTask(ctx, task, session, version, secrets, errors.New("container identity unavailable for healthcheck resume"))
+		}
+		containerID = info.ID
+		containerName = info.Name
+	} else {
+		if deploymentState != deployment.StateStarting {
+			result, reportErr := session.ReportState(ctx, SessionStateReport{
+				State:           string(deployment.StatePulling),
+				ExpectedVersion: version,
+			})
+			if reportErr != nil {
+				return wrapRedacted(reportErr, secrets)
+			}
+			if result == nil {
+				return fmt.Errorf("%w: pulling state report returned no result", ErrUnexpectedResponse)
+			}
+			version = result.StateVersion
+		}
+
+		if err := p.runtime.PullImage(ctx, docker.PullImageRequest{Image: image}); err != nil {
+			return p.failTask(ctx, task, session, version, secrets, err)
+		}
+
+		created, err := p.runtime.CreateContainer(ctx, createRequest)
 		if err != nil {
-			return wrapRedacted(err, secrets)
+			return p.failTask(ctx, task, session, version, secrets, err)
 		}
-		if result == nil {
-			return fmt.Errorf(
-				"%w: pulling state report returned no result",
-				ErrUnexpectedResponse,
-			)
+		if err := validateCreateResult(created, task, expectedName); err != nil {
+			return p.failTask(ctx, task, session, version, secrets, err)
 		}
-		version = result.StateVersion
-	}
 
-	if err := p.runtime.PullImage(ctx, docker.PullImageRequest{
-		Image: image,
-	}); err != nil {
-		return p.failTask(ctx, task, session, version, secrets, err)
-	}
+		if deploymentState != deployment.StateStarting {
+			result, reportErr := session.ReportState(ctx, SessionStateReport{
+				State:           string(deployment.StateStarting),
+				ExpectedVersion: version,
+			})
+			if reportErr != nil {
+				return wrapRedacted(reportErr, secrets)
+			}
+			if result == nil {
+				return fmt.Errorf("%w: starting state report returned no result", ErrUnexpectedResponse)
+			}
+			version = result.StateVersion
+		}
 
-	created, err := p.runtime.CreateContainer(ctx, createRequest)
-	if err != nil {
-		return p.failTask(ctx, task, session, version, secrets, err)
-	}
-	if err := validateCreateResult(created, task, expectedName); err != nil {
-		return p.failTask(ctx, task, session, version, secrets, err)
-	}
+		if err := p.runtime.StartContainer(ctx, created.ID); err != nil {
+			return p.failTask(ctx, task, session, version, secrets, err)
+		}
 
-	if deploymentState != deployment.StateStarting {
-		result, err := session.ReportState(ctx, SessionStateReport{
+		// Report the resulting container identity after StartContainer
+		// succeeded. A same-state starting report persists the identity and
+		// renews the lease.
+		result, reportErr := session.ReportState(ctx, SessionStateReport{
 			State:           string(deployment.StateStarting),
 			ExpectedVersion: version,
+			ContainerID:     created.ID,
+			ContainerName:   created.Name,
 		})
-		if err != nil {
-			return wrapRedacted(err, secrets)
+		if reportErr != nil {
+			return wrapRedacted(reportErr, secrets)
 		}
 		if result == nil {
-			return fmt.Errorf(
-				"%w: starting state report returned no result",
-				ErrUnexpectedResponse,
-			)
+			return fmt.Errorf("%w: container identity state report returned no result", ErrUnexpectedResponse)
 		}
 		version = result.StateVersion
+		containerID = created.ID
+		containerName = created.Name
+
+		if p.logger != nil {
+			p.logger.Printf("task %s deployment %s container %s started (name=%s)", task.TaskID, task.DeploymentID, created.ID, created.Name)
+		}
 	}
 
-	if err := p.runtime.StartContainer(ctx, created.ID); err != nil {
-		return p.failTask(ctx, task, session, version, secrets, err)
-	}
-
-	// Report the resulting container identity only after StartContainer
-	// succeeded. A same-state starting report persists the identity and
-	// renews the lease without claiming healthcheck, active, or cutover
-	// success.
-	result, err := session.ReportState(ctx, SessionStateReport{
-		State:           string(deployment.StateStarting),
+	// Report healthcheck state before running probes.
+	hcResult, err := session.ReportState(ctx, SessionStateReport{
+		State:           string(deployment.StateHealthcheck),
 		ExpectedVersion: version,
-		ContainerID:     created.ID,
-		ContainerName:   created.Name,
 	})
 	if err != nil {
 		return wrapRedacted(err, secrets)
 	}
-	if result == nil {
-		return fmt.Errorf(
-			"%w: container identity state report returned no result",
-			ErrUnexpectedResponse,
-		)
+	if hcResult == nil {
+		return fmt.Errorf("%w: healthcheck state report returned no result", ErrUnexpectedResponse)
 	}
+	version = hcResult.StateVersion
 
+	runner := newHealthcheckRunner(p.runtime)
+	runResult, hcErr := runner.Run(ctx, containerID, task.Config.Healthcheck)
+	if hcErr != nil {
+		return p.failTask(ctx, task, session, version, secrets, hcErr)
+	}
 	if p.logger != nil {
-		p.logger.Printf(
-			"task %s deployment %s container %s started (name=%s)",
-			task.TaskID,
-			task.DeploymentID,
-			created.ID,
-			created.Name,
-		)
+		if runResult.Skipped {
+			p.logger.Printf("task %s deployment %s healthcheck skipped (%s)", task.TaskID, task.DeploymentID, runResult.Reason)
+		} else {
+			p.logger.Printf("task %s deployment %s healthcheck passed (container=%s)", task.TaskID, task.DeploymentID, containerName)
+		}
 	}
 
+	final, err := session.ReportState(ctx, SessionStateReport{
+		State:           string(deployment.StateHealthy),
+		ExpectedVersion: version,
+	})
+	if err != nil {
+		return wrapRedacted(err, secrets)
+	}
+	if final == nil {
+		return fmt.Errorf("%w: healthy state report returned no result", ErrUnexpectedResponse)
+	}
+	_ = final
 	return nil
 }
 

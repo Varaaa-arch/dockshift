@@ -58,10 +58,27 @@ func (s *ProjectService) Create(
 		return ErrInvalidPort
 	}
 
-	if project.HealthcheckTimeoutSec < 1 ||
-		!strings.HasPrefix(project.HealthcheckPath, "/") {
-		return ErrInvalidHealthcheck
+	if strings.TrimSpace(project.HealthcheckJSON) == "" {
+		if project.HealthcheckTimeoutSec < 1 ||
+			!strings.HasPrefix(project.HealthcheckPath, "/") {
+			return ErrInvalidHealthcheck
+		}
 	}
+
+	healthcheck, err := containerconfig.ResolveProjectHealthcheck(
+		project.HealthcheckJSON,
+		project.HealthcheckPath,
+		project.HealthcheckTimeoutSec,
+		project.ContainerPort,
+	)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidHealthcheck, err)
+	}
+	healthcheckJSON, err := containerconfig.MarshalHealthcheckJSON(healthcheck)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidHealthcheck, err)
+	}
+	project.HealthcheckJSON = healthcheckJSON
 
 	if err := containerconfig.ValidateImageRepo(project.ImageRepo); err != nil {
 		return err

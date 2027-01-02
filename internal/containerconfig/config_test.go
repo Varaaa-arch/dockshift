@@ -742,3 +742,180 @@ func TestVolumesJSONParsingAndMarshaling(t *testing.T) {
 		t.Error("MarshalVolumesJSON() accepted invalid volume")
 	}
 }
+
+func TestValidateHealthcheck(t *testing.T) {
+	validHTTP := Healthcheck{
+		Enabled:            true,
+		Type:               HealthcheckTypeHTTP,
+		TimeoutSeconds:     30,
+		IntervalSeconds:    10,
+		FailureThreshold:   3,
+		HTTPPath:           "/health",
+		HTTPPort:           8080,
+		HTTPExpectedStatus: 200,
+	}
+	if err := ValidateHealthcheck(validHTTP); err != nil {
+		t.Fatalf("valid HTTP healthcheck: %v", err)
+	}
+
+	validTCP := Healthcheck{
+		Enabled:          true,
+		Type:             HealthcheckTypeTCP,
+		TimeoutSeconds:   5,
+		IntervalSeconds:  2,
+		FailureThreshold: 1,
+		TCPPort:          5432,
+	}
+	if err := ValidateHealthcheck(validTCP); err != nil {
+		t.Fatalf("valid TCP healthcheck: %v", err)
+	}
+
+	if err := ValidateHealthcheck(Healthcheck{}); err != nil {
+		t.Fatalf("disabled healthcheck: %v", err)
+	}
+	if err := ValidateHealthcheck(Healthcheck{Enabled: false, Type: "bogus"}); err != nil {
+		t.Fatalf("disabled healthcheck with invalid fields should be ignored: %v", err)
+	}
+
+	cases := []struct {
+		name  string
+		hc    Healthcheck
+		field string
+	}{
+		{name: "unknown type", hc: Healthcheck{Enabled: true, Type: "udp", TimeoutSeconds: 1, IntervalSeconds: 1, FailureThreshold: 1}, field: "healthcheck.type"},
+		{name: "missing type", hc: Healthcheck{Enabled: true, TimeoutSeconds: 1, IntervalSeconds: 1, FailureThreshold: 1}, field: "healthcheck.type"},
+		{name: "timeout non-positive", hc: Healthcheck{Enabled: true, Type: HealthcheckTypeTCP, TimeoutSeconds: 0, IntervalSeconds: 1, FailureThreshold: 1, TCPPort: 80}, field: "healthcheck.timeout_seconds"},
+		{name: "interval non-positive", hc: Healthcheck{Enabled: true, Type: HealthcheckTypeTCP, TimeoutSeconds: 1, IntervalSeconds: 0, FailureThreshold: 1, TCPPort: 80}, field: "healthcheck.interval_seconds"},
+		{name: "failure threshold non-positive", hc: Healthcheck{Enabled: true, Type: HealthcheckTypeTCP, TimeoutSeconds: 1, IntervalSeconds: 1, FailureThreshold: 0, TCPPort: 80}, field: "healthcheck.failure_threshold"},
+		{name: "http missing path", hc: Healthcheck{Enabled: true, Type: HealthcheckTypeHTTP, TimeoutSeconds: 1, IntervalSeconds: 1, FailureThreshold: 1, HTTPPort: 80, HTTPExpectedStatus: 200}, field: "healthcheck.http_path"},
+		{name: "http relative path", hc: Healthcheck{Enabled: true, Type: HealthcheckTypeHTTP, TimeoutSeconds: 1, IntervalSeconds: 1, FailureThreshold: 1, HTTPPath: "health", HTTPPort: 80, HTTPExpectedStatus: 200}, field: "healthcheck.http_path"},
+		{name: "http bad port", hc: Healthcheck{Enabled: true, Type: HealthcheckTypeHTTP, TimeoutSeconds: 1, IntervalSeconds: 1, FailureThreshold: 1, HTTPPath: "/health", HTTPPort: 0, HTTPExpectedStatus: 200}, field: "healthcheck.http_port"},
+		{name: "http bad expected status low", hc: Healthcheck{Enabled: true, Type: HealthcheckTypeHTTP, TimeoutSeconds: 1, IntervalSeconds: 1, FailureThreshold: 1, HTTPPath: "/health", HTTPPort: 80, HTTPExpectedStatus: 99}, field: "healthcheck.http_expected_status"},
+		{name: "http bad expected status high", hc: Healthcheck{Enabled: true, Type: HealthcheckTypeHTTP, TimeoutSeconds: 1, IntervalSeconds: 1, FailureThreshold: 1, HTTPPath: "/health", HTTPPort: 80, HTTPExpectedStatus: 600}, field: "healthcheck.http_expected_status"},
+		{name: "tcp bad port", hc: Healthcheck{Enabled: true, Type: HealthcheckTypeTCP, TimeoutSeconds: 1, IntervalSeconds: 1, FailureThreshold: 1, TCPPort: 70000}, field: "healthcheck.tcp_port"},
+		{name: "tcp missing port", hc: Healthcheck{Enabled: true, Type: HealthcheckTypeTCP, TimeoutSeconds: 1, IntervalSeconds: 1, FailureThreshold: 1}, field: "healthcheck.tcp_port"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateHealthcheck(tc.hc)
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			var ve *ValidationError
+			if !errors.As(err, &ve) {
+				t.Fatalf("error type = %T, want *ValidationError", err)
+			}
+			if ve.Field != tc.field {
+				t.Fatalf("field = %q, want %q (err=%v)", ve.Field, tc.field, err)
+			}
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("expected ErrInvalidConfig: %v", err)
+			}
+		})
+	}
+}
+
+func TestHealthcheckJSONParsingAndMarshaling(t *testing.T) {
+	disabled, err := ParseHealthcheckJSON("")
+	if err != nil {
+		t.Fatalf("empty: %v", err)
+	}
+	if disabled.Enabled {
+		t.Fatalf("expected disabled, got %+v", disabled)
+	}
+	disabled, err = ParseHealthcheckJSON("null")
+	if err != nil {
+		t.Fatalf("null: %v", err)
+	}
+	if disabled.Enabled {
+		t.Fatalf("expected disabled for null")
+	}
+
+	raw := `{"enabled":true,"type":"http","timeout_seconds":30,"interval_seconds":10,"failure_threshold":3,"http_path":"/health","http_port":8080,"http_expected_status":200,"tcp_port":0}`
+	hc, err := ParseHealthcheckJSON(raw)
+	if err != nil {
+		t.Fatalf("parse valid: %v", err)
+	}
+	if !hc.Enabled || hc.Type != "http" || hc.HTTPPath != "/health" || hc.HTTPPort != 8080 || hc.HTTPExpectedStatus != 200 {
+		t.Fatalf("unexpected hc: %+v", hc)
+	}
+	encoded, err := MarshalHealthcheckJSON(hc)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	hc2, err := ParseHealthcheckJSON(encoded)
+	if err != nil {
+		t.Fatalf("round trip: %v", err)
+	}
+	if hc2 != hc {
+		t.Fatalf("round trip mismatch: %+v vs %+v", hc2, hc)
+	}
+
+	// unknown field rejected
+	if _, err := ParseHealthcheckJSON(`{"enabled":false,"unknown":1}`); err == nil {
+		t.Fatal("expected unknown field error")
+	}
+	// malformed JSON
+	if _, err := ParseHealthcheckJSON("{"); err == nil {
+		t.Fatal("expected malformed json error")
+	}
+	// invalid config
+	if _, err := ParseHealthcheckJSON(`{"enabled":true,"type":"http","timeout_seconds":1,"interval_seconds":1,"failure_threshold":1,"http_path":"nope","http_port":80,"http_expected_status":200,"tcp_port":0}`); err == nil {
+		t.Fatal("expected invalid config error")
+	}
+}
+
+func TestResolveProjectHealthcheckLegacyCompatibility(t *testing.T) {
+	// no explicit config, no legacy => disabled
+	hc, err := ResolveProjectHealthcheck("", "", 0, 8080)
+	if err != nil {
+		t.Fatalf("disabled: %v", err)
+	}
+	if hc.Enabled {
+		t.Fatalf("expected disabled, got %+v", hc)
+	}
+
+	// legacy columns => enabled HTTP derived
+	hc, err = ResolveProjectHealthcheck("", "/health", 30, 8080)
+	if err != nil {
+		t.Fatalf("legacy: %v", err)
+	}
+	if !hc.Enabled || hc.Type != HealthcheckTypeHTTP || hc.TimeoutSeconds != 30 || hc.IntervalSeconds != DefaultHealthcheckIntervalSeconds || hc.FailureThreshold != DefaultHealthcheckFailureThreshold || hc.HTTPPath != "/health" || hc.HTTPPort != 8080 || hc.HTTPExpectedStatus != DefaultHealthcheckHTTPExpectedStatus {
+		t.Fatalf("unexpected legacy hc: %+v", hc)
+	}
+
+	// explicit JSON takes precedence
+	raw := `{"enabled":true,"type":"tcp","timeout_seconds":5,"interval_seconds":2,"failure_threshold":7,"http_path":"","http_port":0,"http_expected_status":0,"tcp_port":5432}`
+	hc, err = ResolveProjectHealthcheck(raw, "/health", 30, 8080)
+	if err != nil {
+		t.Fatalf("explicit: %v", err)
+	}
+	if hc.Type != HealthcheckTypeTCP || hc.TCPPort != 5432 || hc.FailureThreshold != 7 {
+		t.Fatalf("unexpected explicit hc: %+v", hc)
+	}
+}
+
+func TestHealthcheckValidationErrorsDoNotLeakSecrets(t *testing.T) {
+	secret := "super-secret-env-value"
+	cfg := Config{
+		ImageRepo: "ghcr.io/example/app",
+		Env:       []EnvVar{{Key: "TOKEN", Value: secret}},
+		Healthcheck: Healthcheck{
+			Enabled:            true,
+			Type:               HealthcheckTypeHTTP,
+			TimeoutSeconds:     1,
+			IntervalSeconds:    1,
+			FailureThreshold:   1,
+			HTTPPath:           "bad",
+			HTTPPort:           80,
+			HTTPExpectedStatus: 200,
+		},
+	}
+	err := ValidateConfig(cfg)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("error leaked secret: %v", err)
+	}
+}
