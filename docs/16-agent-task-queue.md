@@ -1,14 +1,20 @@
 # 16. Agent Task Queue, Lease, Retry & Fencing — DockShift
 
-> **Status:** Diimplementasikan pada Phase 3.5 (`dockshift-server`)  
+> **Status:** Diimplementasikan pada Phase 3.5 (`dockshift-server`); diperluas pada Phase 4.3 (`dockshift-server` + `dockshift-agent`)
 > **Project:** DockShift  
-> **Scope:** Persistent agent task queue, polling, lease, renewal, retry, recovery, dan fencing  
-> **Tanggal:** 2026-12-31
+> **Scope:** Persistent agent task queue, polling, lease, renewal, retry, recovery, dan fencing; payload poll Phase 4.3 membawa state deployment dan config container
+> **Tanggal:** 2026-12-31 (diperbarui 2027-01-02)
 
 Dokumen ini menjelaskan kontrak internal dan HTTP Phase 3.5. Fase ini **tidak**
 menjalankan Docker, menarik image, membuat container, healthcheck, reverse
 proxy, cutover rollback, menampilkan log deployment, atau melaporkan state
 deployment dari agent. Semua batasan tersebut berada di luar scope.
+
+Phase 4.3 memperluas payload poll secara **aditif** dengan `deployment_state`,
+`deployment_state_version`, dan `config` container (termasuk environment
+variable terdekripsi) agar agent dapat memvalidasi serta menjalankan task
+`pull -> create -> start`. Detail eksekusi Docker dan batas Phase 4.3 ada di
+`docs/22-container-configuration.md`.
 
 ---
 
@@ -120,13 +126,48 @@ Response sukses `200 OK` (`Cache-Control: no-store`):
   "image_tag": "v1.2.3",
   "attempt": 1,
   "lease_token": "<64 hex chars>",
-  "lease_expires_at": "2026-12-31T10:02:00Z"
+  "lease_expires_at": "2026-12-31T10:02:00Z",
+  "deployment_state": "queued",
+  "deployment_state_version": 0,
+  "config": {
+    "image_repo": "ghcr.io/example/app",
+    "env": [
+      {"key": "API_TOKEN", "value": "<decrypted value>"},
+      {"key": "APP_ENV", "value": "production"}
+    ],
+    "ports": [
+      {"container_port": 8080, "host_port": 18080, "host_ip": "127.0.0.1"}
+    ],
+    "volumes": [
+      {"type": "bind", "source": "/srv/data", "target": "/data", "read_only": true}
+    ],
+    "cpu_limit_nano": 500000000,
+    "memory_limit_bytes": 268435456
+  }
 }
 ```
 
 - `kind` adalah `deploy` atau `rollback`.
-- Payload tidak pernah memuat environment variable (`env_vars` tetap di luar
-  kontrak ini).
+- `deployment_state` dan `deployment_state_version` adalah state deployment
+  saat claim, dipakai agent sebagai dasar laporan state berikutnya.
+- `config` dibangun di dalam transaksi claim dari konfigurasi project saat
+  itu: `image_repo`, environment variable terdekripsi (diurutkan berdasarkan
+  `key_name`), port efektif, volume, dan batas resource. Jika `ports_json`
+  kosong, port fallback `container_port` project dipublikasikan sebagai
+  `<container_port>/tcp` dengan host port dialokasikan Docker.
+- Nilai environment variable adalah **secret**. Nilai hanya dikirim di dalam
+  `config.env`, tidak pernah di field top-level (`env`, `env_vars`,
+  `environment` tetap tidak ada), tidak boleh dicatat di log, dan respons poll
+  selalu memakai `Cache-Control: no-store` baik untuk `200` maupun `204`.
+  Pengiriman ini membutuhkan HTTPS di deployment nyata.
+- Konfigurasi divalidasi server saat claim (termasuk dekripsi env melalui
+  `WithAgentTaskEnvConfig(envRepo, encryptor)`). Konfigurasi tidak valid,
+  dekripsi gagal, atau wiring env tidak lengkap membatalkan transaksi claim
+  sehingga task tidak mendapat lease. Tanpa opsi tersebut `config.env` kosong.
+- Agent memvalidasi field wajib, `kind`, `deployment_state`,
+  `deployment_state_version`, `config`, komposisi image, dan
+  `lease_expires_at` sebelum memproses task; error validasi tidak menyertakan
+  nilai env.
 - `lease_expires_at` diserialisasi sebagai RFC3339 UTC. Di database timestamp
   task disimpan dalam format UTC `YYYY-MM-DD HH:MM:SS` dan dibandingkan dengan
   `julianday(...)`.
@@ -308,10 +349,22 @@ Hubungan keduanya setelah hardening:
 - Tidak ada background sweeper; recovery hanya berjalan saat startup atau
   polling, sehingga lease kedaluwarsa dapat tetap berstatus `leased` sampai
   salah satu kejadian tersebut berlangsung.
-- Payload poll tidak memuat environment variable atau konfigurasi runtime
-  lain.
-- Tidak ada eksekusi Docker/image pull/container/healthcheck/reverse proxy di
-  fase ini.
+- Payload poll Phase 4.3 memuat `config` container dan environment variable
+  terdekripsi; ini bersifat rahasia dan hanya aman lewat HTTPS serta header
+  `no-store`.
+- **Rollback historical config belum didukung (diblokir):** konfigurasi
+  diambil dari project saat claim dan Milestone 3 tidak menyimpan
+  snapshot/revisi konfigurasi per deployment (hanya `image_tag`). Task
+  `rollback` saat ini karena itu dapat memakai config project terkini alih-alih
+  konfigurasi deployment target; ini bukan perilaku aman yang boleh dianggap
+  benar. Diperlukan perluasan arsitektur: snapshot konfigurasi immutable per
+  deployment (port, volume, limit, dan env terenkripsi atau referensi revisi
+  konfigurasi), ditangkap saat deployment dibuat dan dipertahankan untuk target
+  rollback, dengan perubahan kontrak claim/API dan migrasi skema. Hal ini di
+  luar scope Phase 4.3 dan belum diimplementasikan.
+- Kontrak queue sendiri tidak menjalankan Docker/image pull/container/
+  healthcheck/reverse proxy; eksekusi container Phase 4.3 dijelaskan di
+  `docs/22-container-configuration.md`.
 - SQLite tetap single-writer; konkurensi tinggi dapat menghasilkan
   `419/517` busy dan dipetakan ke `DatabaseBusyError`/HTTP 503.
 - Task dan lease disimpan sebagai timestamp teks UTC tanpa presisi sub-detik.
@@ -330,6 +383,24 @@ File utama:
 - `internal/handler/agent_task.go`
 - `internal/router/router.go`
 - `cmd/dockshift-server/main.go`
+
+Perluasan Phase 4.3:
+
+- `internal/containerconfig/config.go` — model `Config`, validasi, JSON helper,
+  determinisme nama container.
+- `internal/service/agent_task.go` — `buildTaskConfig` (port efektif, volume,
+  env terdekripsi, validasi) dan opsi `WithAgentTaskEnvConfig`.
+- `internal/handler/agent_task.go` — field poll `deployment_state`,
+  `deployment_state_version`, `config`; `no-store` pada `200`/`204`.
+- `internal/agent/client.go` — validasi payload poll ketat sebelum task
+  diproses.
+- `internal/docker/reuse.go`, `internal/docker/lifecycle_test.go` — verifikasi
+  kompatibilitas konfigurasi saat reuse container owned (fingerprint
+  `dockshift.config-sha256` + perbandingan config supported; mismatch ditolak
+  tanpa mutasi/secret leakage).
+- `internal/integration/container_config_test.go`,
+  `internal/agent/client_test.go` — test kontrak poll, claim rollback, dan
+  regresi lease pasca-identitas `starting`.
 
 Cakupan test integrasi (`internal/integration/agent_task_*_test.go`):
 

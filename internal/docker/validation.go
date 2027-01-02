@@ -18,7 +18,37 @@ const (
 	maxContainerRefLength   = 256
 	maxIdentityFieldLength  = 64
 	maxContainerNameLength  = 200
+
+	// MinMemoryLimitBytes is the minimum memory limit accepted by the
+	// Docker Engine on Linux (6 MiB).
+	MinMemoryLimitBytes = 6 * 1024 * 1024
+	// MaxNanoCPUs bounds a single container's CPU limit to 1024 CPUs.
+	MaxNanoCPUs int64 = 1024 * 1_000_000_000
+	// MaxMemoryLimitBytes bounds a container's memory limit to 1 TiB.
+	MaxMemoryLimitBytes int64 = 1 << 40
 )
+
+func validateResourceLimits(nanoCPUs, memoryBytes int64) error {
+	if nanoCPUs < 0 {
+		return errors.New("cpu_limit_nano must not be negative")
+	}
+	if nanoCPUs > MaxNanoCPUs {
+		return errors.New("cpu_limit_nano is too large")
+	}
+	if memoryBytes < 0 {
+		return errors.New("memory_limit_bytes must not be negative")
+	}
+	if memoryBytes > 0 && memoryBytes < MinMemoryLimitBytes {
+		return fmt.Errorf(
+			"memory_limit_bytes must be at least %d bytes",
+			MinMemoryLimitBytes,
+		)
+	}
+	if memoryBytes > MaxMemoryLimitBytes {
+		return errors.New("memory_limit_bytes is too large")
+	}
+	return nil
+}
 
 func validateImageReference(image string) error {
 	if image == "" {

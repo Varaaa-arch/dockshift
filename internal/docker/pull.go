@@ -115,6 +115,12 @@ func (a *Adapter) PullImage(ctx context.Context, request PullImageRequest) error
 	return nil
 }
 
+// ValidatePullImageRequest validates a pull request without contacting
+// the Docker daemon.
+func ValidatePullImageRequest(request PullImageRequest) error {
+	return validatePullImageRequest(request)
+}
+
 func validatePullImageRequest(request PullImageRequest) error {
 	if err := validateImageReference(request.Image); err != nil {
 		return invalidRequest("pull", "image: %s", err.Error())

@@ -26,6 +26,7 @@ var (
 	ErrContainerNotFound            = errors.New("docker container not found")
 	ErrContainerAlreadyExists       = errors.New("docker container already exists")
 	ErrContainerNotOwned            = errors.New("docker container is not owned by DockShift")
+	ErrContainerConfigMismatch      = errors.New("docker container configuration mismatch")
 	ErrContainerCreateFailed        = errors.New("docker container create failed")
 	ErrContainerStartFailed         = errors.New("docker container start failed")
 	ErrContainerInspectFailed       = errors.New("docker container inspect failed")

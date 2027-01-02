@@ -15,6 +15,7 @@ import (
 
 	"github.com/moby/moby/api/pkg/authconfig"
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
 )
 
 type recordedRequest struct {
@@ -287,6 +288,16 @@ func (d *fakeDockerDaemon) handleCreate(w http.ResponseWriter, r *http.Request, 
 
 	d.nextID++
 	id := fmt.Sprintf("cid-%d", d.nextID)
+	var exposedPorts network.PortSet
+	if len(request.ExposedPorts) > 0 {
+		exposedPorts = make(network.PortSet, len(request.ExposedPorts))
+		for rawPort := range request.ExposedPorts {
+			parsedPort, err := network.ParsePort(rawPort)
+			if err == nil {
+				exposedPorts[parsedPort] = struct{}{}
+			}
+		}
+	}
 	inspect := &container.InspectResponse{
 		ID:    id,
 		Name:  "/" + name,
@@ -296,10 +307,11 @@ func (d *fakeDockerDaemon) handleCreate(w http.ResponseWriter, r *http.Request, 
 			Running: false,
 		},
 		Config: &container.Config{
-			Image:  request.Image,
-			Env:    append([]string(nil), request.Env...),
-			Labels: cloneStringMap(request.Labels),
-			Tty:    false,
+			Image:        request.Image,
+			Env:          append([]string(nil), request.Env...),
+			Labels:       cloneStringMap(request.Labels),
+			ExposedPorts: exposedPorts,
+			Tty:          false,
 		},
 		HostConfig: request.HostConfig,
 	}
@@ -604,7 +616,7 @@ func TestRealSDKLifecycleAgainstFakeHTTPDaemon(t *testing.T) {
 		t.Fatalf("InspectContainer(missing) error = %v", err)
 	}
 
-	created, err := adapter.CreateContainer(context.Background(), CreateContainerRequest{
+	createRequest := CreateContainerRequest{
 		Identity: identity,
 		Image:    "nginx:1.25",
 		Env:      []string{"APP_ENV=production", "SECRET_TOKEN=do-not-log"},
@@ -615,7 +627,8 @@ func TestRealSDKLifecycleAgainstFakeHTTPDaemon(t *testing.T) {
 			Name:              "on-failure",
 			MaximumRetryCount: 2,
 		},
-	})
+	}
+	created, err := adapter.CreateContainer(context.Background(), createRequest)
 	if err != nil {
 		t.Fatalf("CreateContainer() error = %v", err)
 	}
@@ -655,10 +668,7 @@ func TestRealSDKLifecycleAgainstFakeHTTPDaemon(t *testing.T) {
 		t.Errorf("created restart policy = %+v", createBody.HostConfig.RestartPolicy)
 	}
 
-	reused, err := adapter.CreateContainer(context.Background(), CreateContainerRequest{
-		Identity: identity,
-		Image:    "nginx:1.25",
-	})
+	reused, err := adapter.CreateContainer(context.Background(), createRequest)
 	if err != nil {
 		t.Fatalf("CreateContainer(reuse) error = %v", err)
 	}
@@ -667,6 +677,15 @@ func TestRealSDKLifecycleAgainstFakeHTTPDaemon(t *testing.T) {
 	}
 	if daemon.CountRequests(http.MethodPost, "/v1.47/containers/create") != 1 {
 		t.Error("ContainerCreate called twice for reused identity")
+	}
+
+	incompatibleRequest := createRequest
+	incompatibleRequest.Env = []string{"APP_ENV=staging", "SECRET_TOKEN=do-not-log"}
+	if _, err := adapter.CreateContainer(context.Background(), incompatibleRequest); !errors.Is(err, ErrContainerConfigMismatch) {
+		t.Fatalf("CreateContainer(incompatible) error = %v, want ErrContainerConfigMismatch", err)
+	}
+	if daemon.CountRequests(http.MethodPost, "/v1.47/containers/create") != 1 {
+		t.Error("ContainerCreate called for incompatible existing identity")
 	}
 
 	info, err := adapter.InspectContainer(context.Background(), "cid-1")

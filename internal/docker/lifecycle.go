@@ -44,11 +44,16 @@ type CreateContainerRequest struct {
 	Mounts        []VolumeMount
 	Labels        map[string]string
 	RestartPolicy RestartPolicy
+
+	// CPULimitNano and MemoryLimitBytes are optional basic Docker
+	// resource limits. Zero means no limit.
+	CPULimitNano     int64
+	MemoryLimitBytes int64
 }
 
 func (r CreateContainerRequest) String() string {
 	return fmt.Sprintf(
-		"CreateContainerRequest{Identity:%s, Image:%q, Env:[REDACTED:%d], Ports:%d, Mounts:%d, Labels:%d, RestartPolicy:%s}",
+		"CreateContainerRequest{Identity:%s, Image:%q, Env:[REDACTED:%d], Ports:%d, Mounts:%d, Labels:%d, RestartPolicy:%s, CPULimitNano:%d, MemoryLimitBytes:%d}",
 		r.Identity,
 		r.Image,
 		len(r.Env),
@@ -56,7 +61,17 @@ func (r CreateContainerRequest) String() string {
 		len(r.Mounts),
 		len(r.Labels),
 		r.RestartPolicy.Name,
+		r.CPULimitNano,
+		r.MemoryLimitBytes,
 	)
+}
+
+// ValidateCreateContainerRequest validates a create request without
+// calling the Docker Engine. It is used by callers that must reject
+// invalid configuration before starting external state changes.
+func ValidateCreateContainerRequest(request CreateContainerRequest) error {
+	_, err := prepareCreateContainer(request)
+	return err
 }
 
 // CreateContainerResult reports the created or reused container. Reused is
@@ -176,6 +191,9 @@ func prepareCreateContainer(request CreateContainerRequest) (preparedCreate, err
 	if err != nil {
 		return preparedCreate{}, invalidRequest("create", "restart_policy: %s", err.Error())
 	}
+	if err := validateResourceLimits(request.CPULimitNano, request.MemoryLimitBytes); err != nil {
+		return preparedCreate{}, invalidRequest("create", "%s", err.Error())
+	}
 
 	labels := make(map[string]string, len(request.Labels)+4)
 	for key, value := range request.Labels {
@@ -193,11 +211,28 @@ func prepareCreateContainer(request CreateContainerRequest) (preparedCreate, err
 		Labels:       labels,
 		ExposedPorts: exposedPorts,
 	}
+	resources := container.Resources{}
+	if request.CPULimitNano > 0 {
+		resources.NanoCPUs = request.CPULimitNano
+	}
+	if request.MemoryLimitBytes > 0 {
+		resources.Memory = request.MemoryLimitBytes
+	}
 	hostConfig := &container.HostConfig{
 		PortBindings:  portBindings,
 		Mounts:        mounts,
 		RestartPolicy: restartPolicy,
+		Resources:     resources,
 	}
+
+	digest, err := computeConfigDigest(config, hostConfig)
+	if err != nil {
+		return preparedCreate{}, invalidRequest(
+			"create",
+			"could not compute container configuration digest",
+		)
+	}
+	labels[LabelConfigDigest] = digest
 
 	return preparedCreate{
 		identity:   request.Identity,
@@ -210,9 +245,10 @@ func prepareCreateContainer(request CreateContainerRequest) (preparedCreate, err
 func reuseOrRejectCreate(
 	operation string,
 	prepared preparedCreate,
-	existing ContainerInfo,
+	existing inspectedContainer,
 ) (CreateContainerResult, error) {
-	if !existing.Owned {
+	info := existing.info
+	if !info.Owned {
 		return CreateContainerResult{}, newError(
 			operation,
 			ErrContainerNotOwned,
@@ -222,7 +258,7 @@ func reuseOrRejectCreate(
 			),
 		)
 	}
-	if existing.Identity != prepared.identity {
+	if info.Identity != prepared.identity {
 		return CreateContainerResult{}, newError(
 			operation,
 			ErrContainerNotOwned,
@@ -233,12 +269,25 @@ func reuseOrRejectCreate(
 		)
 	}
 
-	id := existing.ID
+	id := info.ID
 	if id == "" {
 		return CreateContainerResult{}, newError(
 			operation,
 			ErrContainerCreateFailed,
 			errors.New("existing container is missing its Docker ID"),
+		)
+	}
+
+	if field := incompatibleConfigField(prepared, existing.config); field != "" {
+		return CreateContainerResult{}, newError(
+			operation,
+			ErrContainerCreateFailed,
+			fmt.Errorf(
+				"%w: existing container %q differs in %s",
+				ErrContainerConfigMismatch,
+				prepared.name,
+				field,
+			),
 		)
 	}
 
@@ -424,21 +473,21 @@ func (a *Adapter) inspectOwnedOptional(
 	operation string,
 	containerRef string,
 ) (ContainerInfo, bool, error) {
-	info, found, err := a.inspectRaw(ctx, containerRef)
+	inspected, found, err := a.inspectRaw(ctx, containerRef)
 	if err != nil {
 		return ContainerInfo{}, false, classifyError(ctx, operation, inspectFallback(operation), err)
 	}
 	if !found {
 		return ContainerInfo{}, false, nil
 	}
-	if !info.Owned {
+	if !inspected.info.Owned {
 		return ContainerInfo{}, false, newError(
 			operation,
 			ErrContainerNotOwned,
 			fmt.Errorf("docker container %q is not owned by DockShift", containerRef),
 		)
 	}
-	return info, true, nil
+	return inspected.info, true, nil
 }
 
 func inspectFallback(operation string) error {
@@ -456,11 +505,16 @@ func inspectFallback(operation string) error {
 	}
 }
 
+type inspectedContainer struct {
+	info   ContainerInfo
+	config containerConfigSnapshot
+}
+
 // inspectRaw returns found=false only for a not-found Docker error.
 func (a *Adapter) inspectRaw(
 	ctx context.Context,
 	containerRef string,
-) (ContainerInfo, bool, error) {
+) (inspectedContainer, bool, error) {
 	result, err := a.engine.ContainerInspect(
 		ctx,
 		containerRef,
@@ -468,13 +522,16 @@ func (a *Adapter) inspectRaw(
 	)
 	if err != nil {
 		if cerrdefs.IsNotFound(err) {
-			return ContainerInfo{}, false, nil
+			return inspectedContainer{}, false, nil
 		}
-		return ContainerInfo{}, false, err
+		return inspectedContainer{}, false, err
 	}
 
-	info := containerInfoFromInspect(result.Container, containerRef)
-	return info, true, nil
+	inspected := inspectedContainer{
+		info:   containerInfoFromInspect(result.Container, containerRef),
+		config: containerConfigFromInspect(result.Container),
+	}
+	return inspected, true, nil
 }
 
 func containerInfoFromInspect(

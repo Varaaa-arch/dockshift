@@ -29,6 +29,8 @@ type SessionStateReport struct {
 	State           string
 	ExpectedVersion uint64
 	ErrorMessage    string
+	ContainerID     string
+	ContainerName   string
 }
 
 // TaskSession is the lease-fenced reporting boundary handed to a task
@@ -566,6 +568,8 @@ func (s *taskSession) ReportState(
 			State:           report.State,
 			ExpectedVersion: report.ExpectedVersion,
 			ErrorMessage:    report.ErrorMessage,
+			ContainerID:     report.ContainerID,
+			ContainerName:   report.ContainerName,
 		},
 	)
 	if err != nil {

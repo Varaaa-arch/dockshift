@@ -354,6 +354,14 @@ func TestDeploymentRequestsMigrationFreshSchemaAndDown(t *testing.T) {
 		db,
 		migrations.Files,
 	); err != nil {
+		t.Fatalf("migrate down 0009: %v", err)
+	}
+
+	if err := storage.MigrateDown(
+		ctx,
+		db,
+		migrations.Files,
+	); err != nil {
 		t.Fatalf("migrate down 0008 before 0007: %v", err)
 	}
 
@@ -425,8 +433,14 @@ func TestDeploymentRequestsMigrationFreshSchemaAndDown(t *testing.T) {
 		t.Errorf("migration version after down = %d, want 4", latest)
 	}
 
-	if _, err := deployRepo.FindByID(ctx, "deploy-1"); err != nil {
-		t.Fatalf("deployment lost after down: %v", err)
+	var deploymentCount int
+	if err := db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM deployments WHERE id = 'deploy-1'
+	`).Scan(&deploymentCount); err != nil {
+		t.Fatalf("check deployment after down: %v", err)
+	}
+	if deploymentCount != 1 {
+		t.Fatalf("deployment lost after down: %d", deploymentCount)
 	}
 
 	assertForeignKeyCheckEmpty(t, db)
@@ -514,7 +528,7 @@ func TestDeploymentRequestsMigrationExistingDatabaseUpDown(t *testing.T) {
 	}
 
 	createTestNode(t, db, "node-existing")
-	createTestProject(
+	createLegacyMigrationProject(
 		t,
 		db,
 		"project-existing",
@@ -524,7 +538,7 @@ func TestDeploymentRequestsMigrationExistingDatabaseUpDown(t *testing.T) {
 
 	deployRepo := repository.NewDeploymentRepository(db)
 
-	createTestDeployment(t, deployRepo, repository.Deployment{
+	createLegacyMigrationDeployment(t, db, repository.Deployment{
 		ID:        "deploy-active",
 		ProjectID: "project-existing",
 		ImageTag:  "v1.2.3",
@@ -544,7 +558,7 @@ func TestDeploymentRequestsMigrationExistingDatabaseUpDown(t *testing.T) {
 		},
 	})
 
-	createTestDeployment(t, deployRepo, repository.Deployment{
+	createLegacyMigrationDeployment(t, db, repository.Deployment{
 		ID:        "deploy-failed",
 		ProjectID: "project-existing",
 		ImageTag:  "v1.2.4",
@@ -581,52 +595,85 @@ func TestDeploymentRequestsMigrationExistingDatabaseUpDown(t *testing.T) {
 		t.Fatalf("read latest migration version: %v", err)
 	}
 
-	if latestVersion != 8 {
-		t.Errorf("latest migration version = %d, want 8", latestVersion)
+	if latestVersion != 9 {
+		t.Errorf("latest migration version = %d, want 9", latestVersion)
 	}
 
 	verifyExistingLifecycleData := func(t *testing.T) {
 		t.Helper()
 
-		active, err := deployRepo.FindByID(ctx, "deploy-active")
-		if err != nil {
+		var (
+			imageTag     string
+			kind         string
+			state        string
+			stateVersion int64
+			errorValue   sql.NullString
+			startedAt    sql.NullString
+			finishedAt   sql.NullString
+		)
+		if err := db.QueryRowContext(ctx, `
+			SELECT image_tag, kind, state, state_version, error_message, started_at, finished_at
+			FROM deployments
+			WHERE id = 'deploy-active'
+		`).Scan(
+			&imageTag,
+			&kind,
+			&state,
+			&stateVersion,
+			&errorValue,
+			&startedAt,
+			&finishedAt,
+		); err != nil {
 			t.Fatalf("find existing active deployment: %v", err)
 		}
 
-		if active.ImageTag != "v1.2.3" ||
-			active.Kind != deployment.KindDeploy ||
-			active.State != deployment.StateActive ||
-			active.StateVersion != 0 ||
-			!active.ErrorMessage.Valid ||
-			active.ErrorMessage.String != "preserved" ||
-			!active.StartedAt.Valid ||
-			active.StartedAt.String != "2026-01-01 00:00:01" ||
-			!active.FinishedAt.Valid ||
-			active.FinishedAt.String != "2026-01-01 00:00:05" {
-			t.Errorf("existing active deployment changed: %+v", active)
+		if imageTag != "v1.2.3" ||
+			kind != string(deployment.KindDeploy) ||
+			state != string(deployment.StateActive) ||
+			stateVersion != 0 ||
+			!errorValue.Valid ||
+			errorValue.String != "preserved" ||
+			!startedAt.Valid ||
+			startedAt.String != "2026-01-01 00:00:01" ||
+			!finishedAt.Valid ||
+			finishedAt.String != "2026-01-01 00:00:05" {
+			t.Errorf("existing active deployment changed: image=%q kind=%q state=%q version=%d error=%+v started=%+v finished=%+v", imageTag, kind, state, stateVersion, errorValue, startedAt, finishedAt)
 		}
 
-		failed, err := deployRepo.FindByID(ctx, "deploy-failed")
-		if err != nil {
+		var (
+			failedState   string
+			replacesValue sql.NullString
+		)
+		if err := db.QueryRowContext(ctx, `
+			SELECT state, replaces_deployment_id
+			FROM deployments
+			WHERE id = 'deploy-failed'
+		`).Scan(&failedState, &replacesValue); err != nil {
 			t.Fatalf("find existing failed deployment: %v", err)
 		}
 
-		if failed.State != deployment.StateFailed ||
-			!failed.ReplacesDeploymentID.Valid ||
-			failed.ReplacesDeploymentID.String != "deploy-active" {
-			t.Errorf("existing failed deployment changed: %+v", failed)
+		if failedState != string(deployment.StateFailed) ||
+			!replacesValue.Valid ||
+			replacesValue.String != "deploy-active" {
+			t.Errorf("existing failed deployment changed: state=%q replaces=%+v", failedState, replacesValue)
 		}
 
-		project, err := repository.NewProjectRepository(db).
-			FindByID(ctx, "project-existing")
-		if err != nil {
+		var (
+			activeDeploymentID sql.NullString
+			projectName        string
+		)
+		if err := db.QueryRowContext(ctx, `
+			SELECT name, active_deployment_id
+			FROM projects
+			WHERE id = 'project-existing'
+		`).Scan(&projectName, &activeDeploymentID); err != nil {
 			t.Fatalf("find existing project: %v", err)
 		}
 
-		if !project.ActiveDeploymentID.Valid ||
-			project.ActiveDeploymentID.String != "deploy-active" ||
-			project.Name != "existing-app" {
-			t.Errorf("existing project changed: %+v", project)
+		if !activeDeploymentID.Valid ||
+			activeDeploymentID.String != "deploy-active" ||
+			projectName != "existing-app" {
+			t.Errorf("existing project changed: name=%q active=%+v", projectName, activeDeploymentID)
 		}
 
 		assertForeignKeyCheckEmpty(t, db)
@@ -676,6 +723,14 @@ func TestDeploymentRequestsMigrationExistingDatabaseUpDown(t *testing.T) {
 	if gotRequest.ID != "request-existing" ||
 		gotRequest.RequestHash != requestHash {
 		t.Errorf("unexpected request after migration: %+v", gotRequest)
+	}
+
+	if err := storage.MigrateDown(
+		ctx,
+		db,
+		migrations.Files,
+	); err != nil {
+		t.Fatalf("migrate down 0009 on existing database: %v", err)
 	}
 
 	if err := storage.MigrateDown(

@@ -11,6 +11,10 @@ const (
 	LabelManagedBy    = "dockshift.managed-by"
 	LabelProjectID    = "dockshift.project-id"
 	LabelDeploymentID = "dockshift.deployment-id"
+	// LabelConfigDigest records a SHA-256 digest of the supported,
+	// non-secret container configuration and environment key names.
+	// Environment values are never included in the label.
+	LabelConfigDigest = "dockshift.config-sha256"
 
 	ManagedByValue = "dockshift-agent"
 )

@@ -33,7 +33,8 @@ func run() error {
 	)
 	defer stop()
 
-	if err := validateEncryptionKey(); err != nil {
+	encryptor, err := loadEncryptionKey()
+	if err != nil {
 		return err
 	}
 
@@ -66,10 +67,12 @@ func run() error {
 	taskRepo := repository.NewAgentTaskRepository(db)
 	eventRepo := repository.NewDeploymentEventRepository(db)
 	logRepo := repository.NewDeploymentLogRepository(db)
+	envRepo := repository.NewEnvVarRepository(db)
 	taskService := service.NewAgentTaskService(
 		taskRepo,
 		deploymentRepo,
 		projectRepo,
+		service.WithAgentTaskEnvConfig(envRepo, encryptor),
 	)
 	stateService := service.NewDeploymentStateService(
 		eventRepo,
@@ -178,21 +181,27 @@ func getEnv(key, fallback string) string {
 	return value
 }
 
-func validateEncryptionKey() error {
+func loadEncryptionKey() (*security.Encryptor, error) {
 	key := os.Getenv("DOCKSHIFT_ENCRYPTION_KEY")
 
 	if key == "" {
-		return errors.New(
+		return nil, errors.New(
 			"DOCKSHIFT_ENCRYPTION_KEY is required",
 		)
 	}
 
-	if _, err := security.NewEncryptor(key); err != nil {
-		return fmt.Errorf(
+	encryptor, err := security.NewEncryptor(key)
+	if err != nil {
+		return nil, fmt.Errorf(
 			"invalid DOCKSHIFT_ENCRYPTION_KEY: %w",
 			err,
 		)
 	}
 
-	return nil
+	return encryptor, nil
+}
+
+func validateEncryptionKey() error {
+	_, err := loadEncryptionKey()
+	return err
 }

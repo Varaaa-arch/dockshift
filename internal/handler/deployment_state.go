@@ -33,13 +33,17 @@ type reportDeploymentStateRequest struct {
 	State           string  `json:"state"`
 	ExpectedVersion *uint64 `json:"expected_version"`
 	ErrorMessage    string  `json:"error_message"`
+	ContainerID     string  `json:"container_id"`
+	ContainerName   string  `json:"container_name"`
 }
 
 type reportDeploymentStateResponse struct {
-	DeploymentID string `json:"deployment_id"`
-	TaskID       string `json:"task_id"`
-	State        string `json:"state"`
-	StateVersion uint64 `json:"state_version"`
+	DeploymentID  string `json:"deployment_id"`
+	TaskID        string `json:"task_id"`
+	State         string `json:"state"`
+	StateVersion  uint64 `json:"state_version"`
+	ContainerID   string `json:"container_id,omitempty"`
+	ContainerName string `json:"container_name,omitempty"`
 }
 
 // ReportState applies a lease-fenced deployment state report for the
@@ -117,6 +121,8 @@ func (h *DeploymentStateHandler) ReportState(
 			State:           deployment.State(req.State),
 			ExpectedVersion: *req.ExpectedVersion,
 			ErrorMessage:    req.ErrorMessage,
+			ContainerID:     req.ContainerID,
+			ContainerName:   req.ContainerName,
 		},
 	)
 	if err != nil {
@@ -129,10 +135,12 @@ func (h *DeploymentStateHandler) ReportState(
 	w.WriteHeader(http.StatusOK)
 
 	_ = json.NewEncoder(w).Encode(reportDeploymentStateResponse{
-		DeploymentID: result.DeploymentID,
-		TaskID:       result.TaskID,
-		State:        string(result.State),
-		StateVersion: result.StateVersion,
+		DeploymentID:  result.DeploymentID,
+		TaskID:        result.TaskID,
+		State:         string(result.State),
+		StateVersion:  result.StateVersion,
+		ContainerID:   result.ContainerID,
+		ContainerName: result.ContainerName,
 	})
 }
 
@@ -193,7 +201,8 @@ func writeDeploymentStateError(
 		errors.Is(err, repository.ErrTaskDeploymentState),
 		errors.Is(err, repository.ErrCrossProjectDeployment),
 		errors.Is(err, repository.ErrDeploymentNotActive),
-		errors.Is(err, repository.ErrInvalidActiveDeployment):
+		errors.Is(err, repository.ErrInvalidActiveDeployment),
+		errors.Is(err, repository.ErrDeploymentIdentityConflict):
 		http.Error(
 			w,
 			"deployment state conflict",

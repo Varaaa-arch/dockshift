@@ -14,11 +14,17 @@ type EnvVar struct {
 }
 
 type EnvVarRepository struct {
-	db *sql.DB
+	db DBTX
 }
 
 func NewEnvVarRepository(db *sql.DB) *EnvVarRepository {
 	return &EnvVarRepository{db: db}
+}
+
+// WithTx returns a repository bound to the supplied transaction so
+// callers can combine environment variable reads with task claiming.
+func (r *EnvVarRepository) WithTx(tx *sql.Tx) *EnvVarRepository {
+	return &EnvVarRepository{db: tx}
 }
 
 func (r *EnvVarRepository) Create(

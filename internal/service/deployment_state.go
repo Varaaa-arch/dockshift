@@ -14,6 +14,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"dockshift/internal/containerconfig"
 	"dockshift/internal/deployment"
 	"dockshift/internal/repository"
 	"dockshift/internal/task"
@@ -218,18 +219,25 @@ type DeploymentStateReportInput struct {
 	State           deployment.State
 	ExpectedVersion uint64
 	ErrorMessage    string
+	// ContainerID and ContainerName optionally report the resulting
+	// Docker container identity after a successful container start. They
+	// are accepted only while the deployment is in the starting state.
+	ContainerID   string
+	ContainerName string
 }
 
 // DeploymentStateResult is returned for both newly applied reports and
 // idempotent replays. Replay is true when the same report was already
 // applied; in that case no state version or event was added.
 type DeploymentStateResult struct {
-	DeploymentID string
-	TaskID       string
-	State        deployment.State
-	StateVersion uint64
-	Changed      bool
-	Replay       bool
+	DeploymentID  string
+	TaskID        string
+	State         deployment.State
+	StateVersion  uint64
+	Changed       bool
+	Replay        bool
+	ContainerID   string
+	ContainerName string
 }
 
 // ReportState validates the authenticated node's task lease, applies an
@@ -290,6 +298,30 @@ func (s *DeploymentStateService) ReportState(
 	)
 	if err != nil {
 		return nil, err
+	}
+
+	containerID := strings.TrimSpace(input.ContainerID)
+	containerName := strings.TrimSpace(input.ContainerName)
+	hasContainerIdentity := containerID != "" || containerName != ""
+	if hasContainerIdentity {
+		if parsedState != deployment.StateStarting {
+			return nil, &InvalidDeploymentStateReportError{
+				Field:  "container_id",
+				Reason: "is only valid when reporting the starting state",
+			}
+		}
+		if containerID == "" {
+			return nil, &InvalidDeploymentStateReportError{
+				Field:  "container_id",
+				Reason: "is required when container_name is set",
+			}
+		}
+		if containerName == "" {
+			return nil, &InvalidDeploymentStateReportError{
+				Field:  "container_name",
+				Reason: "is required when container_id is set",
+			}
+		}
 	}
 
 	now := s.now().UTC()
@@ -361,6 +393,34 @@ func (s *DeploymentStateService) ReportState(
 				}
 			}
 
+			if hasContainerIdentity {
+				if err := containerconfig.ValidateReportedContainerIdentity(
+					project.ID,
+					deploymentRecord.ID,
+					containerID,
+					containerName,
+				); err != nil {
+					return asInvalidDeploymentStateReportError(err)
+				}
+
+				existingID := nullStringValue(deploymentRecord.ContainerID)
+				existingName := nullStringValue(deploymentRecord.ContainerName)
+				if existingID != "" && existingID != containerID {
+					return &DeploymentStateReportConflictError{
+						DeploymentID: deploymentID,
+						TaskID:       taskID,
+						Reason:       "container_id differs from persisted container identity",
+					}
+				}
+				if existingName != "" && existingName != containerName {
+					return &DeploymentStateReportConflictError{
+						DeploymentID: deploymentID,
+						TaskID:       taskID,
+						Reason:       "container_name differs from persisted container identity",
+					}
+				}
+			}
+
 			if err := validateAgentReportState(
 				deploymentRecord.State,
 				parsedState,
@@ -396,6 +456,8 @@ func (s *DeploymentStateService) ReportState(
 					return err
 				}
 
+				replayed.ContainerID = nullStringValue(deploymentRecord.ContainerID)
+				replayed.ContainerName = nullStringValue(deploymentRecord.ContainerName)
 				result = replayed
 
 				return nil
@@ -438,6 +500,8 @@ func (s *DeploymentStateService) ReportState(
 						ExpectedVersion: input.ExpectedVersion,
 						OccurredAt:      nowString,
 						ErrorMessage:    errorMessageForDeployment,
+						ContainerID:     containerID,
+						ContainerName:   containerName,
 					},
 				)
 			if err != nil {
@@ -459,10 +523,12 @@ func (s *DeploymentStateService) ReportState(
 				}
 
 				result = &DeploymentStateResult{
-					DeploymentID: updated.ID,
-					TaskID:       taskID,
-					State:        updated.State,
-					StateVersion: updated.StateVersion,
+					DeploymentID:  updated.ID,
+					TaskID:        taskID,
+					State:         updated.State,
+					StateVersion:  updated.StateVersion,
+					ContainerID:   nullStringValue(updated.ContainerID),
+					ContainerName: nullStringValue(updated.ContainerName),
 				}
 
 				return nil
@@ -544,11 +610,13 @@ func (s *DeploymentStateService) ReportState(
 			}
 
 			result = &DeploymentStateResult{
-				DeploymentID: updated.ID,
-				TaskID:       taskID,
-				State:        updated.State,
-				StateVersion: updated.StateVersion,
-				Changed:      true,
+				DeploymentID:  updated.ID,
+				TaskID:        taskID,
+				State:         updated.State,
+				StateVersion:  updated.StateVersion,
+				Changed:       true,
+				ContainerID:   nullStringValue(updated.ContainerID),
+				ContainerName: nullStringValue(updated.ContainerName),
 			}
 
 			return nil
@@ -559,6 +627,24 @@ func (s *DeploymentStateService) ReportState(
 	}
 
 	return result, nil
+}
+
+func nullStringValue(value sql.NullString) string {
+	if !value.Valid {
+		return ""
+	}
+	return strings.TrimSpace(value.String)
+}
+
+func asInvalidDeploymentStateReportError(err error) error {
+	var validationErr *containerconfig.ValidationError
+	if errors.As(err, &validationErr) {
+		return &InvalidDeploymentStateReportError{
+			Field:  validationErr.Field,
+			Reason: validationErr.Reason,
+		}
+	}
+	return err
 }
 
 func validateAgentReportState(

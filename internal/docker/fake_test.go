@@ -278,6 +278,25 @@ func ownedInspectResult(identity ContainerIdentity, id string) client.ContainerI
 	}
 }
 
+func ownedInspectForRequest(
+	t *testing.T,
+	identity ContainerIdentity,
+	id string,
+	request CreateContainerRequest,
+) container.InspectResponse {
+	t.Helper()
+
+	prepared, err := prepareCreateContainer(request)
+	if err != nil {
+		t.Fatalf("prepareCreateContainer() error = %v", err)
+	}
+	inspect := ownedInspect(identity, id, nil, false)
+	inspect.Image = prepared.config.Image
+	inspect.Config = prepared.config
+	inspect.HostConfig = prepared.hostConfig
+	return inspect
+}
+
 func ownedInspect(
 	identity ContainerIdentity,
 	id string,

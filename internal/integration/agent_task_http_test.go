@@ -199,7 +199,10 @@ func TestAgentTaskHTTPPollAuthAndPayloadContract(t *testing.T) {
 
 	expectedKeys := []string{
 		"attempt",
+		"config",
 		"deployment_id",
+		"deployment_state",
+		"deployment_state_version",
 		"image_tag",
 		"kind",
 		"lease_expires_at",
@@ -226,8 +229,46 @@ func TestAgentTaskHTTPPollAuthAndPayloadContract(t *testing.T) {
 		payload["project_id"] != "project-http-1" ||
 		payload["kind"] != "deploy" ||
 		payload["image_tag"] != "v1" ||
-		payload["attempt"] != float64(1) {
+		payload["attempt"] != float64(1) ||
+		payload["deployment_state"] != "queued" ||
+		payload["deployment_state_version"] != float64(0) {
 		t.Errorf("poll payload mismatch: %+v", payload)
+	}
+
+	configPayload, ok := payload["config"].(map[string]any)
+	if !ok {
+		t.Fatalf("poll config = %#v, want object", payload["config"])
+	}
+	if configPayload["image_repo"] != "ghcr.io/example/app-project-http-1" {
+		t.Errorf("poll config image_repo = %v", configPayload["image_repo"])
+	}
+	configKeys := make([]string, 0, len(configPayload))
+	for key := range configPayload {
+		configKeys = append(configKeys, key)
+	}
+	sort.Strings(configKeys)
+	wantConfigKeys := []string{
+		"cpu_limit_nano",
+		"env",
+		"image_repo",
+		"memory_limit_bytes",
+		"ports",
+		"volumes",
+	}
+	if strings.Join(configKeys, ",") != strings.Join(wantConfigKeys, ",") {
+		t.Errorf("poll config keys = %v, want %v", configKeys, wantConfigKeys)
+	}
+	portsPayload, ok := configPayload["ports"].([]any)
+	if !ok || len(portsPayload) != 1 {
+		t.Fatalf("poll config ports = %#v, want one legacy port", configPayload["ports"])
+	}
+	portPayload, _ := portsPayload[0].(map[string]any)
+	if portPayload["container_port"] != float64(8080) ||
+		portPayload["host_port"] != float64(0) {
+		t.Errorf("poll config port = %v, want legacy container port 8080", portPayload)
+	}
+	if volumesPayload, ok := configPayload["volumes"].([]any); !ok || len(volumesPayload) != 0 {
+		t.Errorf("poll config volumes = %#v, want empty array", configPayload["volumes"])
 	}
 
 	leaseToken, _ := payload["lease_token"].(string)

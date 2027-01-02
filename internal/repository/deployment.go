@@ -22,7 +22,28 @@ var (
 	ErrInvalidActiveDeployment = errors.New(
 		"project ID and deployment ID are required",
 	)
+	ErrDeploymentIdentityConflict = errors.New(
+		"deployment container identity conflict",
+	)
 )
+
+// DeploymentIdentityConflictError identifies an attempt to overwrite a
+// deployment's already-persisted Docker container identity.
+type DeploymentIdentityConflictError struct {
+	ID string
+}
+
+func (e *DeploymentIdentityConflictError) Error() string {
+	return fmt.Sprintf(
+		"%s: deployment %q already has a different container identity",
+		ErrDeploymentIdentityConflict,
+		e.ID,
+	)
+}
+
+func (e *DeploymentIdentityConflictError) Unwrap() error {
+	return ErrDeploymentIdentityConflict
+}
 
 // DeploymentNotFoundError identifies a missing deployment while also
 // matching sql.ErrNoRows for callers that use the standard sentinel.
@@ -127,6 +148,11 @@ type Deployment struct {
 	// not overwrite an existing FinishedAt; future deployment events
 	// will record the rollback cutover time separately.
 	FinishedAt sql.NullString
+	// ContainerID and ContainerName persist the Docker container identity
+	// reported by the agent after a successful container creation/start.
+	// They remain NULL until the agent reports the resulting identity.
+	ContainerID   sql.NullString
+	ContainerName sql.NullString
 }
 
 type DeploymentRepository struct {
@@ -218,7 +244,9 @@ func (r *DeploymentRepository) Create(
 				error_message,
 				created_at,
 				started_at,
-				finished_at
+				finished_at,
+				container_id,
+				container_name
 			)
 			VALUES (
 				?,
@@ -231,6 +259,8 @@ func (r *DeploymentRepository) Create(
 				?,
 				?,
 				COALESCE(NULLIF(?, ''), CURRENT_TIMESTAMP),
+				?,
+				?,
 				?,
 				?
 			)
@@ -247,6 +277,8 @@ func (r *DeploymentRepository) Create(
 			record.CreatedAt,
 			record.StartedAt,
 			record.FinishedAt,
+			record.ContainerID,
+			record.ContainerName,
 		)
 		if err != nil {
 			if isDeploymentInProgressUniqueError(err) {
@@ -293,7 +325,9 @@ func (r *DeploymentRepository) ListByProjectID(
 			error_message,
 			created_at,
 			started_at,
-			finished_at
+			finished_at,
+			container_id,
+			container_name
 		FROM deployments
 		WHERE project_id = ?
 		ORDER BY created_at DESC, id DESC
@@ -350,7 +384,9 @@ func (r *DeploymentRepository) ListByProjectIDPaged(
 				error_message,
 				created_at,
 				started_at,
-				finished_at
+				finished_at,
+				container_id,
+				container_name
 			FROM deployments
 			WHERE project_id = ?
 			ORDER BY created_at DESC, id DESC
@@ -372,7 +408,9 @@ func (r *DeploymentRepository) ListByProjectIDPaged(
 				error_message,
 				created_at,
 				started_at,
-				finished_at
+				finished_at,
+				container_id,
+				container_name
 			FROM deployments
 			WHERE project_id = ?
 				AND (
@@ -417,6 +455,12 @@ type DeploymentTransitionParams struct {
 	ExpectedVersion uint64
 	OccurredAt      string
 	ErrorMessage    string
+
+	// ContainerID and ContainerName optionally persist the Docker
+	// container identity associated with the reported state. Empty values
+	// leave any previously stored identity unchanged.
+	ContainerID   string
+	ContainerName string
 }
 
 // UpdateState applies a state transition using optimistic concurrency.
@@ -474,7 +518,23 @@ func (r *DeploymentRepository) ApplyStateTransition(
 		}
 
 		if !transition.Changed {
-			updated = current
+			if params.ContainerID != "" || params.ContainerName != "" {
+				if err := updateDeploymentIdentityTx(
+					ctx,
+					tx,
+					current,
+					params.ContainerID,
+					params.ContainerName,
+				); err != nil {
+					return err
+				}
+				updated, err = findDeploymentByID(ctx, tx, params.ID)
+				if err != nil {
+					return fmt.Errorf("read updated deployment identity: %w", err)
+				}
+			} else {
+				updated = current
+			}
 			result = transition
 
 			return nil
@@ -503,6 +563,14 @@ func (r *DeploymentRepository) ApplyStateTransition(
 						AND finished_at IS NULL
 						THEN COALESCE(NULLIF(?, ''), CURRENT_TIMESTAMP)
 					ELSE finished_at
+				END,
+				container_id = CASE
+					WHEN ? <> '' THEN ?
+					ELSE container_id
+				END,
+				container_name = CASE
+					WHEN ? <> '' THEN ?
+					ELSE container_name
 				END
 			WHERE id = ?
 				AND state = ?
@@ -517,6 +585,10 @@ func (r *DeploymentRepository) ApplyStateTransition(
 			occurredAt,
 			transition.State,
 			occurredAt,
+			strings.TrimSpace(params.ContainerID),
+			strings.TrimSpace(params.ContainerID),
+			strings.TrimSpace(params.ContainerName),
+			strings.TrimSpace(params.ContainerName),
 			params.ID,
 			current.State,
 			current.StateVersion,
@@ -574,6 +646,72 @@ func (r *DeploymentRepository) ApplyStateTransition(
 	return updated, result, nil
 }
 
+func updateDeploymentIdentityTx(
+	ctx context.Context,
+	tx DBTX,
+	current *Deployment,
+	containerID string,
+	containerName string,
+) error {
+	containerID = strings.TrimSpace(containerID)
+	containerName = strings.TrimSpace(containerName)
+
+	if existing := strings.TrimSpace(current.ContainerID.String); current.ContainerID.Valid &&
+		existing != "" && containerID != "" && existing != containerID {
+		return &DeploymentIdentityConflictError{ID: current.ID}
+	}
+	if existing := strings.TrimSpace(current.ContainerName.String); current.ContainerName.Valid &&
+		existing != "" && containerName != "" && existing != containerName {
+		return &DeploymentIdentityConflictError{ID: current.ID}
+	}
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE deployments
+		SET
+			container_id = CASE
+				WHEN ? <> '' THEN ?
+				ELSE container_id
+			END,
+			container_name = CASE
+				WHEN ? <> '' THEN ?
+				ELSE container_name
+			END
+		WHERE id = ?
+			AND state = ?
+			AND state_version = ?
+	`,
+		containerID,
+		containerID,
+		containerName,
+		containerName,
+		current.ID,
+		current.State,
+		current.StateVersion,
+	)
+	if err != nil {
+		if IsBusyError(err) {
+			return &DatabaseBusyError{
+				Operation: "update deployment container identity",
+				Err:       err,
+			}
+		}
+		return fmt.Errorf("update deployment container identity: %w", err)
+	}
+
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("deployment identity rows affected: %w", err)
+	}
+	if affected != 1 {
+		return &deployment.VersionConflictError{
+			Expected: current.StateVersion,
+			Actual:   current.StateVersion,
+		}
+	}
+
+	return nil
+}
+
 // FindInProgressByProjectID returns the project's in-progress
 // deployment, if any. The partial unique index guarantees at most one.
 func (r *DeploymentRepository) FindInProgressByProjectID(
@@ -593,7 +731,9 @@ func (r *DeploymentRepository) FindInProgressByProjectID(
 			error_message,
 			created_at,
 			started_at,
-			finished_at
+			finished_at,
+			container_id,
+			container_name
 		FROM deployments
 		WHERE project_id = ?
 			AND state IN ('queued', 'pulling', 'starting', 'healthcheck')
@@ -624,7 +764,9 @@ func (r *DeploymentRepository) FindActiveByProjectID(
 			d.error_message,
 			d.created_at,
 			d.started_at,
-			d.finished_at
+			d.finished_at,
+			d.container_id,
+			d.container_name
 		FROM projects AS p
 		INNER JOIN deployments AS d
 			ON d.id = p.active_deployment_id
@@ -827,7 +969,9 @@ func findDeploymentByID(
 			error_message,
 			created_at,
 			started_at,
-			finished_at
+			finished_at,
+			container_id,
+			container_name
 		FROM deployments
 		WHERE id = ?
 	`, id)
@@ -871,6 +1015,8 @@ func scanDeployment(row interface {
 		&record.CreatedAt,
 		&record.StartedAt,
 		&record.FinishedAt,
+		&record.ContainerID,
+		&record.ContainerName,
 	)
 	if err != nil {
 		return nil, err

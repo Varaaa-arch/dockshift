@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -260,16 +261,29 @@ func TestCreateContainerRequestStringRedactsEnv(t *testing.T) {
 
 func TestCreateContainerReusesExistingOwnedContainer(t *testing.T) {
 	identity := ContainerIdentity{ProjectID: "proj-1", DeploymentID: "dep-1"}
+	request := CreateContainerRequest{
+		Identity: identity,
+		Image:    "nginx:1.25",
+		Env:      []string{"APP_ENV=production"},
+		Ports:    []PortBinding{{ContainerPort: "80/tcp", HostPort: "8080"}},
+		Mounts:   []VolumeMount{{Type: "volume", Source: "cache", Target: "/cache"}},
+		Labels:   map[string]string{"app": "web"},
+		RestartPolicy: RestartPolicy{
+			Name:              "on-failure",
+			MaximumRetryCount: 2,
+		},
+		CPULimitNano:     500_000_000,
+		MemoryLimitBytes: 64 * 1024 * 1024,
+	}
 	engine := &fakeEngine{
 		inspectFn: func(context.Context, string, client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
-			return ownedInspectResult(identity, "cid-existing"), nil
+			return client.ContainerInspectResult{
+				Container: ownedInspectForRequest(t, identity, "cid-existing", request),
+			}, nil
 		},
 	}
 	adapter := newTestAdapter(t, engine, Config{})
-	result, err := adapter.CreateContainer(context.Background(), CreateContainerRequest{
-		Identity: identity,
-		Image:    "nginx:1.25",
-	})
+	result, err := adapter.CreateContainer(context.Background(), request)
 	if err != nil {
 		t.Fatalf("CreateContainer() error = %v", err)
 	}
@@ -281,6 +295,334 @@ func TestCreateContainerReusesExistingOwnedContainer(t *testing.T) {
 	}
 	if engine.Count("ContainerRemove") != 0 || engine.Count("ContainerStop") != 0 {
 		t.Fatalf("adapter performed destructive op on existing container: %v", engine.Calls())
+	}
+}
+
+func TestCreateContainerRejectsIncompatibleExistingOwnedContainer(t *testing.T) {
+	identity := ContainerIdentity{ProjectID: "proj-1", DeploymentID: "dep-1"}
+	baseRequest := CreateContainerRequest{
+		Identity: identity,
+		Image:    "ghcr.io/example/app:v1",
+		Env: []string{
+			"API_TOKEN=original-secret-value",
+			"APP_ENV=production",
+		},
+		Ports: []PortBinding{
+			{ContainerPort: "80/tcp", HostPort: "8080", HostIP: "127.0.0.1"},
+		},
+		Mounts: []VolumeMount{
+			{Type: "bind", Source: "/srv/data", Target: "/data", ReadOnly: true},
+			{Type: "volume", Source: "cache", Target: "/cache"},
+		},
+		Labels: map[string]string{"app": "web"},
+		RestartPolicy: RestartPolicy{
+			Name:              "on-failure",
+			MaximumRetryCount: 2,
+		},
+		CPULimitNano:     500_000_000,
+		MemoryLimitBytes: 64 * 1024 * 1024,
+	}
+
+	tests := []struct {
+		name   string
+		mutate func(*CreateContainerRequest)
+	}{
+		{
+			name: "image differs",
+			mutate: func(r *CreateContainerRequest) {
+				r.Image = "ghcr.io/example/app:v2"
+			},
+		},
+		{
+			name: "env value differs",
+			mutate: func(r *CreateContainerRequest) {
+				r.Env = []string{
+					"API_TOKEN=rotated-secret-value",
+					"APP_ENV=production",
+				}
+			},
+		},
+		{
+			name: "env key removed",
+			mutate: func(r *CreateContainerRequest) {
+				r.Env = []string{"APP_ENV=production"}
+			},
+		},
+		{
+			name: "env key added",
+			mutate: func(r *CreateContainerRequest) {
+				r.Env = append(r.Env, "DEBUG=true")
+			},
+		},
+		{
+			name: "port host port differs",
+			mutate: func(r *CreateContainerRequest) {
+				r.Ports = []PortBinding{
+					{ContainerPort: "80/tcp", HostPort: "9090", HostIP: "127.0.0.1"},
+				}
+			},
+		},
+		{
+			name: "port removed",
+			mutate: func(r *CreateContainerRequest) {
+				r.Ports = nil
+			},
+		},
+		{
+			name: "mount source differs",
+			mutate: func(r *CreateContainerRequest) {
+				r.Mounts = []VolumeMount{
+					{Type: "bind", Source: "/srv/other", Target: "/data", ReadOnly: true},
+					{Type: "volume", Source: "cache", Target: "/cache"},
+				}
+			},
+		},
+		{
+			name: "mount read only differs",
+			mutate: func(r *CreateContainerRequest) {
+				r.Mounts = []VolumeMount{
+					{Type: "bind", Source: "/srv/data", Target: "/data", ReadOnly: false},
+					{Type: "volume", Source: "cache", Target: "/cache"},
+				}
+			},
+		},
+		{
+			name: "cpu limit differs",
+			mutate: func(r *CreateContainerRequest) {
+				r.CPULimitNano = 1_000_000_000
+			},
+		},
+		{
+			name: "memory limit differs",
+			mutate: func(r *CreateContainerRequest) {
+				r.MemoryLimitBytes = 128 * 1024 * 1024
+			},
+		},
+		{
+			name: "restart policy differs",
+			mutate: func(r *CreateContainerRequest) {
+				r.RestartPolicy = RestartPolicy{Name: "always"}
+			},
+		},
+		{
+			name: "user label differs",
+			mutate: func(r *CreateContainerRequest) {
+				r.Labels = map[string]string{"app": "api"}
+			},
+		},
+		{
+			name: "user label removed",
+			mutate: func(r *CreateContainerRequest) {
+				r.Labels = nil
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			existing := ownedInspectForRequest(t, identity, "cid-existing", baseRequest)
+			engine := &fakeEngine{
+				inspectFn: func(context.Context, string, client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
+					return client.ContainerInspectResult{Container: existing}, nil
+				},
+			}
+			adapter := newTestAdapter(t, engine, Config{})
+			request := baseRequest
+			tt.mutate(&request)
+
+			_, err := adapter.CreateContainer(context.Background(), request)
+			if err == nil {
+				t.Fatal("CreateContainer() reused incompatible owned container")
+			}
+			if !errors.Is(err, ErrContainerConfigMismatch) {
+				t.Fatalf("error = %v, want ErrContainerConfigMismatch", err)
+			}
+			if !errors.Is(err, ErrContainerCreateFailed) {
+				t.Fatalf("error = %v, want ErrContainerCreateFailed", err)
+			}
+			for _, secret := range []string{
+				"original-secret-value",
+				"rotated-secret-value",
+			} {
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("error leaked environment value: %v", err)
+				}
+			}
+			if engine.Count("ContainerCreate") != 0 ||
+				engine.Count("ContainerStop") != 0 ||
+				engine.Count("ContainerRemove") != 0 {
+				t.Fatalf("adapter performed mutating operation: %v", engine.Calls())
+			}
+		})
+	}
+
+	t.Run("tampered configuration fingerprint", func(t *testing.T) {
+		existing := ownedInspectForRequest(t, identity, "cid-existing", baseRequest)
+		existing.Config.Labels[LabelConfigDigest] = strings.Repeat("0", 64)
+		engine := &fakeEngine{
+			inspectFn: func(context.Context, string, client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
+				return client.ContainerInspectResult{Container: existing}, nil
+			},
+		}
+		adapter := newTestAdapter(t, engine, Config{})
+		_, err := adapter.CreateContainer(context.Background(), baseRequest)
+		if !errors.Is(err, ErrContainerConfigMismatch) {
+			t.Fatalf("error = %v, want ErrContainerConfigMismatch", err)
+		}
+		if engine.Count("ContainerCreate") != 0 {
+			t.Fatalf("ContainerCreate called for mismatched fingerprint: %v", engine.Calls())
+		}
+	})
+}
+
+func TestCreateContainerCompatibleReuseVariants(t *testing.T) {
+	identity := ContainerIdentity{ProjectID: "proj-1", DeploymentID: "dep-1"}
+	baseRequest := CreateContainerRequest{
+		Identity: identity,
+		Image:    "ghcr.io/example/app:v1",
+		Env: []string{
+			"API_TOKEN=original-secret-value",
+			"APP_ENV=production",
+		},
+		Ports: []PortBinding{
+			{ContainerPort: "80/tcp", HostPort: "8080", HostIP: "127.0.0.1"},
+		},
+		Mounts: []VolumeMount{
+			{Type: "volume", Source: "cache", Target: "/cache"},
+		},
+		Labels:           map[string]string{"app": "web"},
+		CPULimitNano:     500_000_000,
+		MemoryLimitBytes: 64 * 1024 * 1024,
+	}
+
+	t.Run("env order tolerated", func(t *testing.T) {
+		existing := ownedInspectForRequest(t, identity, "cid-existing", baseRequest)
+		request := baseRequest
+		request.Env = []string{
+			"APP_ENV=production",
+			"API_TOKEN=original-secret-value",
+		}
+		engine := &fakeEngine{
+			inspectFn: func(context.Context, string, client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
+				return client.ContainerInspectResult{Container: existing}, nil
+			},
+		}
+		adapter := newTestAdapter(t, engine, Config{})
+		result, err := adapter.CreateContainer(context.Background(), request)
+		if err != nil {
+			t.Fatalf("CreateContainer() error = %v", err)
+		}
+		if !result.Reused || result.ID != "cid-existing" {
+			t.Fatalf("result = %+v", result)
+		}
+	})
+
+	t.Run("unspecified host ip normalized", func(t *testing.T) {
+		request := baseRequest
+		request.Ports = []PortBinding{
+			{ContainerPort: "80/tcp", HostPort: "8080"},
+		}
+		existing := ownedInspectForRequest(t, identity, "cid-existing", request)
+		existing.HostConfig.PortBindings = map[network.Port][]network.PortBinding{
+			network.MustParsePort("80/tcp"): {{
+				HostIP:   netip.MustParseAddr("0.0.0.0"),
+				HostPort: "8080",
+			}},
+		}
+		engine := &fakeEngine{
+			inspectFn: func(context.Context, string, client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
+				return client.ContainerInspectResult{Container: existing}, nil
+			},
+		}
+		adapter := newTestAdapter(t, engine, Config{})
+		result, err := adapter.CreateContainer(context.Background(), request)
+		if err != nil {
+			t.Fatalf("CreateContainer() error = %v", err)
+		}
+		if !result.Reused || result.ID != "cid-existing" {
+			t.Fatalf("result = %+v", result)
+		}
+	})
+
+	t.Run("image inherited env and labels tolerated with digest", func(t *testing.T) {
+		existing := ownedInspectForRequest(t, identity, "cid-existing", baseRequest)
+		existing.Config.Env = append(existing.Config.Env, "PATH=/usr/bin")
+		existing.Config.Labels["org.opencontainers.image.title"] = "example"
+		engine := &fakeEngine{
+			inspectFn: func(context.Context, string, client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
+				return client.ContainerInspectResult{Container: existing}, nil
+			},
+		}
+		adapter := newTestAdapter(t, engine, Config{})
+		result, err := adapter.CreateContainer(context.Background(), baseRequest)
+		if err != nil {
+			t.Fatalf("CreateContainer() error = %v", err)
+		}
+		if !result.Reused || result.ID != "cid-existing" {
+			t.Fatalf("result = %+v", result)
+		}
+	})
+
+	t.Run("legacy container without digest exact config reused", func(t *testing.T) {
+		existing := ownedInspectForRequest(t, identity, "cid-existing", baseRequest)
+		delete(existing.Config.Labels, LabelConfigDigest)
+		engine := &fakeEngine{
+			inspectFn: func(context.Context, string, client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
+				return client.ContainerInspectResult{Container: existing}, nil
+			},
+		}
+		adapter := newTestAdapter(t, engine, Config{})
+		result, err := adapter.CreateContainer(context.Background(), baseRequest)
+		if err != nil {
+			t.Fatalf("CreateContainer() error = %v", err)
+		}
+		if !result.Reused || result.ID != "cid-existing" {
+			t.Fatalf("result = %+v", result)
+		}
+	})
+
+	t.Run("legacy container with extra env rejected", func(t *testing.T) {
+		existing := ownedInspectForRequest(t, identity, "cid-existing", baseRequest)
+		delete(existing.Config.Labels, LabelConfigDigest)
+		existing.Config.Env = append(existing.Config.Env, "PATH=/usr/bin")
+		engine := &fakeEngine{
+			inspectFn: func(context.Context, string, client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
+				return client.ContainerInspectResult{Container: existing}, nil
+			},
+		}
+		adapter := newTestAdapter(t, engine, Config{})
+		_, err := adapter.CreateContainer(context.Background(), baseRequest)
+		if !errors.Is(err, ErrContainerConfigMismatch) {
+			t.Fatalf("error = %v, want ErrContainerConfigMismatch", err)
+		}
+	})
+}
+
+func TestCreateContainerConfigDigestLabelRedactsEnv(t *testing.T) {
+	identity := ContainerIdentity{ProjectID: "proj-1", DeploymentID: "dep-1"}
+	engine := &fakeEngine{
+		inspectFn: func(context.Context, string, client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
+			return client.ContainerInspectResult{}, cerrdefs.ErrNotFound.WithMessage("no such container")
+		},
+		createFn: func(context.Context, client.ContainerCreateOptions) (client.ContainerCreateResult, error) {
+			return client.ContainerCreateResult{ID: "cid-new"}, nil
+		},
+	}
+	adapter := newTestAdapter(t, engine, Config{})
+	_, err := adapter.CreateContainer(context.Background(), CreateContainerRequest{
+		Identity: identity,
+		Image:    "nginx:1.25",
+		Env:      []string{"SECRET_TOKEN=super-secret-value"},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer() error = %v", err)
+	}
+	digest := engine.lastCreate.Config.Labels[LabelConfigDigest]
+	if len(digest) != 64 {
+		t.Fatalf("config digest length = %d, want 64", len(digest))
+	}
+	if strings.Contains(digest, "super-secret-value") {
+		t.Fatalf("config digest leaked env value: %s", digest)
 	}
 }
 
@@ -331,23 +673,26 @@ func TestCreateContainerConflictResolution(t *testing.T) {
 
 	t.Run("reuses winner of create race", func(t *testing.T) {
 		inspectCalls := 0
+		request := CreateContainerRequest{
+			Identity: identity,
+			Image:    "nginx:1.25",
+		}
 		engine := &fakeEngine{
 			inspectFn: func(context.Context, string, client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
 				inspectCalls++
 				if inspectCalls == 1 {
 					return client.ContainerInspectResult{}, cerrdefs.ErrNotFound.WithMessage("no such container")
 				}
-				return ownedInspectResult(identity, "cid-winner"), nil
+				return client.ContainerInspectResult{
+					Container: ownedInspectForRequest(t, identity, "cid-winner", request),
+				}, nil
 			},
 			createFn: func(context.Context, client.ContainerCreateOptions) (client.ContainerCreateResult, error) {
 				return client.ContainerCreateResult{}, cerrdefs.ErrConflict.WithMessage("name already in use")
 			},
 		}
 		adapter := newTestAdapter(t, engine, Config{})
-		result, err := adapter.CreateContainer(context.Background(), CreateContainerRequest{
-			Identity: identity,
-			Image:    "nginx:1.25",
-		})
+		result, err := adapter.CreateContainer(context.Background(), request)
 		if err != nil {
 			t.Fatalf("CreateContainer() error = %v", err)
 		}

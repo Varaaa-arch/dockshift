@@ -3,6 +3,9 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"strings"
+
+	"dockshift/internal/containerconfig"
 )
 
 type Project struct {
@@ -17,6 +20,10 @@ type Project struct {
 	HealthcheckTimeoutSec int
 	CreatedAt             string
 	ActiveDeploymentID    sql.NullString
+	VolumesJSON           string
+	PortsJSON             string
+	CPULimitNano          int64
+	MemoryLimitBytes      int64
 }
 
 type ProjectRepository struct {
@@ -37,7 +44,32 @@ func (r *ProjectRepository) Create(
 	ctx context.Context,
 	project Project,
 ) error {
-	_, err := r.db.ExecContext(ctx, `
+	ports, err := containerconfig.ParsePortsJSON(project.PortsJSON)
+	if err != nil {
+		return err
+	}
+	portsJSON, err := containerconfig.MarshalPortsJSON(ports)
+	if err != nil {
+		return err
+	}
+
+	volumes, err := containerconfig.ParseVolumesJSON(project.VolumesJSON)
+	if err != nil {
+		return err
+	}
+	volumesJSON, err := containerconfig.MarshalVolumesJSON(volumes)
+	if err != nil {
+		return err
+	}
+
+	if err := containerconfig.ValidateLimits(
+		project.CPULimitNano,
+		project.MemoryLimitBytes,
+	); err != nil {
+		return err
+	}
+
+	_, err = r.db.ExecContext(ctx, `
 		INSERT INTO projects (
 			id,
 			node_id,
@@ -47,19 +79,27 @@ func (r *ProjectRepository) Create(
 			container_port,
 			domain,
 			healthcheck_path,
-			healthcheck_timeout_sec
+			healthcheck_timeout_sec,
+			volumes_json,
+			ports_json,
+			cpu_limit_nano,
+			memory_limit_bytes
 		)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
-		project.ID,
-		project.NodeID,
-		project.Name,
-		project.ImageRepo,
-		project.DefaultTag,
+		strings.TrimSpace(project.ID),
+		strings.TrimSpace(project.NodeID),
+		strings.TrimSpace(project.Name),
+		strings.TrimSpace(project.ImageRepo),
+		strings.TrimSpace(project.DefaultTag),
 		project.ContainerPort,
-		project.Domain,
+		strings.TrimSpace(project.Domain),
 		project.HealthcheckPath,
 		project.HealthcheckTimeoutSec,
+		volumesJSON,
+		portsJSON,
+		project.CPULimitNano,
+		project.MemoryLimitBytes,
 	)
 
 	return err
@@ -81,7 +121,11 @@ func (r *ProjectRepository) FindByID(
 			healthcheck_path,
 			healthcheck_timeout_sec,
 			created_at,
-			active_deployment_id
+			active_deployment_id,
+			volumes_json,
+			ports_json,
+			cpu_limit_nano,
+			memory_limit_bytes
 		FROM projects
 		WHERE id = ?
 	`, id)
@@ -105,7 +149,11 @@ func (r *ProjectRepository) FindByName(
 			healthcheck_path,
 			healthcheck_timeout_sec,
 			created_at,
-			active_deployment_id
+			active_deployment_id,
+			volumes_json,
+			ports_json,
+			cpu_limit_nano,
+			memory_limit_bytes
 		FROM projects
 		WHERE name = ?
 	`, name)
@@ -129,7 +177,11 @@ func (r *ProjectRepository) ListByNodeID(
 			healthcheck_path,
 			healthcheck_timeout_sec,
 			created_at,
-			active_deployment_id
+			active_deployment_id,
+			volumes_json,
+			ports_json,
+			cpu_limit_nano,
+			memory_limit_bytes
 		FROM projects
 		WHERE node_id = ?
 		ORDER BY created_at DESC, id DESC
@@ -174,6 +226,10 @@ func scanProject(row interface {
 		&project.HealthcheckTimeoutSec,
 		&project.CreatedAt,
 		&project.ActiveDeploymentID,
+		&project.VolumesJSON,
+		&project.PortsJSON,
+		&project.CPULimitNano,
+		&project.MemoryLimitBytes,
 	)
 	if err != nil {
 		return nil, err
