@@ -528,6 +528,49 @@ func TestMigrationRollback(t *testing.T) {
 		"deployment_events",
 	}
 
+	// Rollback migration 0009_container_configuration.
+	if err := storage.MigrateDown(
+		ctx, db, migrations.Files,
+	); err != nil {
+		t.Fatalf(
+			"rollback container configuration migration: %v", err,
+		)
+	}
+
+	for _, tc := range []struct {
+		table  string
+		column string
+	}{
+		{"projects", "volumes_json"},
+		{"projects", "ports_json"},
+		{"projects", "cpu_limit_nano"},
+		{"projects", "memory_limit_bytes"},
+		{"deployments", "container_id"},
+		{"deployments", "container_name"},
+	} {
+		var count int
+		if err := db.QueryRowContext(ctx, `
+			SELECT COUNT(*)
+			FROM pragma_table_info(?)
+			WHERE name = ?
+		`, tc.table, tc.column).Scan(&count); err != nil {
+			t.Fatalf("check %s.%s after down: %v", tc.table, tc.column, err)
+		}
+		if count != 0 {
+			t.Errorf("expected %s.%s removed after rolling back 0009, got %d", tc.table, tc.column, count)
+		}
+	}
+
+	var versionAfter0009Down int
+	if err := db.QueryRowContext(ctx, `
+		SELECT COALESCE(MAX(version), 0) FROM schema_migrations
+	`).Scan(&versionAfter0009Down); err != nil {
+		t.Fatalf("read version after down 0009: %v", err)
+	}
+	if versionAfter0009Down != 8 {
+		t.Errorf("version after down 0009 = %d, want 8", versionAfter0009Down)
+	}
+
 	// Rollback migration 0008_deployment_logs.
 	if err := storage.MigrateDown(
 		ctx, db, migrations.Files,

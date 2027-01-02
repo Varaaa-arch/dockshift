@@ -119,7 +119,17 @@ func TestHTTPClientPollNoTaskAndTask(t *testing.T) {
 				"image_tag":"v1",
 				"attempt":1,
 				"lease_token":"lease-secret-token",
-				"lease_expires_at":"2026-01-02T00:02:00Z"
+				"lease_expires_at":"2026-01-02T00:02:00Z",
+				"deployment_state":"queued",
+				"deployment_state_version":0,
+				"config":{
+					"image_repo":"ghcr.io/example/app",
+					"env":[{"key":"APP_ENV","value":"production"}],
+					"ports":[{"container_port":8080,"host_port":0,"host_ip":""}],
+					"volumes":[],
+					"cpu_limit_nano":0,
+					"memory_limit_bytes":0
+				}
 			}`)
 		}))
 		defer srv.Close()
@@ -138,6 +148,14 @@ func TestHTTPClientPollNoTaskAndTask(t *testing.T) {
 			claim.Task.Kind != "deploy" ||
 			claim.Task.ImageTag != "v1" ||
 			claim.Task.Attempt != 1 ||
+			claim.Task.DeploymentState != "queued" ||
+			claim.Task.DeploymentStateVersion != 0 ||
+			claim.Task.Config.ImageRepo != "ghcr.io/example/app" ||
+			len(claim.Task.Config.Env) != 1 ||
+			claim.Task.Config.Env[0].Key != "APP_ENV" ||
+			claim.Task.Config.Env[0].Value != "production" ||
+			len(claim.Task.Config.Ports) != 1 ||
+			claim.Task.Config.Ports[0].ContainerPort != 8080 ||
 			claim.LeaseToken != "lease-secret-token" {
 			t.Errorf("unexpected claim: %+v", claim)
 		}
@@ -374,7 +392,9 @@ func TestHTTPClientRejectsMalformedSuccessResponses(t *testing.T) {
 			body: `{
 				"task_id":"t","deployment_id":"d","project_id":"p",
 				"kind":"deploy","image_tag":"v1","attempt":1,
-				"lease_token":"l","lease_expires_at":"not-a-time"
+				"lease_token":"l","lease_expires_at":"not-a-time",
+				"deployment_state":"queued","deployment_state_version":0,
+				"config":{"image_repo":"ghcr.io/example/app","env":[],"ports":[],"volumes":[],"cpu_limit_nano":0,"memory_limit_bytes":0}
 			}`,
 			call: func(ctx context.Context, c *HTTPClient) error {
 				_, err := c.PollTask(ctx)
@@ -388,7 +408,55 @@ func TestHTTPClientRejectsMalformedSuccessResponses(t *testing.T) {
 			body: `{
 				"task_id":"t","deployment_id":"d","project_id":"p",
 				"kind":"unknown","image_tag":"v1","attempt":1,
-				"lease_token":"l","lease_expires_at":"2026-01-02T00:02:00Z"
+				"lease_token":"l","lease_expires_at":"2026-01-02T00:02:00Z",
+				"deployment_state":"queued","deployment_state_version":0,
+				"config":{"image_repo":"ghcr.io/example/app","env":[],"ports":[],"volumes":[],"cpu_limit_nano":0,"memory_limit_bytes":0}
+			}`,
+			call: func(ctx context.Context, c *HTTPClient) error {
+				_, err := c.PollTask(ctx)
+				return err
+			},
+			wantErr: ErrUnexpectedResponse,
+		},
+		{
+			name:   "poll missing deployment state",
+			status: http.StatusOK,
+			body: `{
+				"task_id":"t","deployment_id":"d","project_id":"p",
+				"kind":"deploy","image_tag":"v1","attempt":1,
+				"lease_token":"l","lease_expires_at":"2026-01-02T00:02:00Z",
+				"config":{"image_repo":"ghcr.io/example/app","env":[],"ports":[],"volumes":[],"cpu_limit_nano":0,"memory_limit_bytes":0}
+			}`,
+			call: func(ctx context.Context, c *HTTPClient) error {
+				_, err := c.PollTask(ctx)
+				return err
+			},
+			wantErr: ErrUnexpectedResponse,
+		},
+		{
+			name:   "poll missing config",
+			status: http.StatusOK,
+			body: `{
+				"task_id":"t","deployment_id":"d","project_id":"p",
+				"kind":"deploy","image_tag":"v1","attempt":1,
+				"lease_token":"l","lease_expires_at":"2026-01-02T00:02:00Z",
+				"deployment_state":"queued","deployment_state_version":0
+			}`,
+			call: func(ctx context.Context, c *HTTPClient) error {
+				_, err := c.PollTask(ctx)
+				return err
+			},
+			wantErr: ErrUnexpectedResponse,
+		},
+		{
+			name:   "poll invalid config secret not leaked",
+			status: http.StatusOK,
+			body: `{
+				"task_id":"t","deployment_id":"d","project_id":"p",
+				"kind":"deploy","image_tag":"v1","attempt":1,
+				"lease_token":"l","lease_expires_at":"2026-01-02T00:02:00Z",
+				"deployment_state":"queued","deployment_state_version":0,
+				"config":{"image_repo":"ghcr.io/example/app","env":[{"key":"BAD-KEY","value":"super-secret-value"}],"ports":[],"volumes":[],"cpu_limit_nano":0,"memory_limit_bytes":0}
 			}`,
 			call: func(ctx context.Context, c *HTTPClient) error {
 				_, err := c.PollTask(ctx)

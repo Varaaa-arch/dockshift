@@ -430,6 +430,10 @@ func TestAgentTasksMigrationFreshSchemaAndDown(t *testing.T) {
 	}
 
 	if err := storage.MigrateDown(ctx, db, migrations.Files); err != nil {
+		t.Fatalf("migrate down 0009: %v", err)
+	}
+
+	if err := storage.MigrateDown(ctx, db, migrations.Files); err != nil {
 		t.Fatalf("migrate down 0008: %v", err)
 	}
 
@@ -489,8 +493,14 @@ func TestAgentTasksMigrationFreshSchemaAndDown(t *testing.T) {
 		t.Errorf("deployments after down = %d, want 4", deployments)
 	}
 
-	if _, err := deployRepo.FindByID(ctx, "deploy-1"); err != nil {
-		t.Fatalf("deployment lost after down: %v", err)
+	var deploymentCountAfterDown int
+	if err := db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM deployments WHERE id = 'deploy-1'
+	`).Scan(&deploymentCountAfterDown); err != nil {
+		t.Fatalf("check deployment after down: %v", err)
+	}
+	if deploymentCountAfterDown != 1 {
+		t.Fatalf("deployment lost after down: %d", deploymentCountAfterDown)
 	}
 
 	assertForeignKeyCheckEmpty(t, db)
@@ -545,12 +555,18 @@ func TestAgentTasksMigrationExistingDatabaseUpDown(t *testing.T) {
 	}
 
 	createTestNode(t, db, "node-existing")
-	createTestProject(t, db, "project-existing", "node-existing", "existing-app")
+	createLegacyMigrationProject(
+		t,
+		db,
+		"project-existing",
+		"node-existing",
+		"existing-app",
+	)
 
 	deployRepo := repository.NewDeploymentRepository(db)
 	requestRepo := repository.NewDeploymentRequestRepository(db)
 
-	createTestDeployment(t, deployRepo, repository.Deployment{
+	createLegacyMigrationDeployment(t, db, repository.Deployment{
 		ID:        "deploy-existing",
 		ProjectID: "project-existing",
 		ImageTag:  "v1.2.3",
@@ -605,36 +621,51 @@ func TestAgentTasksMigrationExistingDatabaseUpDown(t *testing.T) {
 	`).Scan(&latestVersion); err != nil {
 		t.Fatalf("read latest migration version: %v", err)
 	}
-	if latestVersion != 8 {
-		t.Errorf("latest migration version = %d, want 8", latestVersion)
+	if latestVersion != 9 {
+		t.Errorf("latest migration version = %d, want 9", latestVersion)
 	}
 
 	verifyExistingData := func(t *testing.T) {
 		t.Helper()
 
-		active, err := deployRepo.FindByID(ctx, "deploy-existing")
-		if err != nil {
+		var (
+			imageTag   string
+			kind       string
+			state      string
+			errorValue sql.NullString
+		)
+		if err := db.QueryRowContext(ctx, `
+			SELECT image_tag, kind, state, error_message
+			FROM deployments
+			WHERE id = 'deploy-existing'
+		`).Scan(&imageTag, &kind, &state, &errorValue); err != nil {
 			t.Fatalf("find existing deployment: %v", err)
 		}
 
-		if active.ImageTag != "v1.2.3" ||
-			active.Kind != deployment.KindDeploy ||
-			active.State != deployment.StateActive ||
-			!active.ErrorMessage.Valid ||
-			active.ErrorMessage.String != "preserved" {
-			t.Errorf("existing deployment changed: %+v", active)
+		if imageTag != "v1.2.3" ||
+			kind != string(deployment.KindDeploy) ||
+			state != string(deployment.StateActive) ||
+			!errorValue.Valid ||
+			errorValue.String != "preserved" {
+			t.Errorf("existing deployment changed: image=%q kind=%q state=%q error=%+v", imageTag, kind, state, errorValue)
 		}
 
-		project, err := repository.NewProjectRepository(db).
-			FindByID(ctx, "project-existing")
-		if err != nil {
+		var (
+			activeDeploymentID sql.NullString
+			projectName        string
+		)
+		if err := db.QueryRowContext(ctx, `
+			SELECT name, active_deployment_id
+			FROM projects
+			WHERE id = 'project-existing'
+		`).Scan(&projectName, &activeDeploymentID); err != nil {
 			t.Fatalf("find existing project: %v", err)
 		}
 
-		if !project.ActiveDeploymentID.Valid ||
-			project.ActiveDeploymentID.String != "deploy-existing" ||
-			project.Name != "existing-app" {
-			t.Errorf("existing project changed: %+v", project)
+		if !activeDeploymentID.Valid ||
+			activeDeploymentID.String != "deploy-existing" ||
+			projectName != "existing-app" {
+			t.Errorf("existing project changed: name=%q active=%+v", projectName, activeDeploymentID)
 		}
 
 		request, err := requestRepo.FindByDeploymentID(ctx, "deploy-existing")
@@ -650,6 +681,26 @@ func TestAgentTasksMigrationExistingDatabaseUpDown(t *testing.T) {
 	}
 
 	verifyExistingData(t)
+
+	migratedDeployment, err := deployRepo.FindByID(ctx, "deploy-existing")
+	if err != nil {
+		t.Fatalf("find migrated deployment: %v", err)
+	}
+	if migratedDeployment.ContainerID.Valid || migratedDeployment.ContainerName.Valid {
+		t.Errorf("migrated deployment unexpected container identity: %+v", migratedDeployment)
+	}
+
+	migratedProject, err := repository.NewProjectRepository(db).
+		FindByID(ctx, "project-existing")
+	if err != nil {
+		t.Fatalf("find migrated project: %v", err)
+	}
+	if migratedProject.VolumesJSON != "[]" ||
+		migratedProject.PortsJSON != "[]" ||
+		migratedProject.CPULimitNano != 0 ||
+		migratedProject.MemoryLimitBytes != 0 {
+		t.Errorf("migrated project configuration defaults mismatch: %+v", migratedProject)
+	}
 
 	taskRepo := repository.NewAgentTaskRepository(db)
 
@@ -671,6 +722,10 @@ func TestAgentTasksMigrationExistingDatabaseUpDown(t *testing.T) {
 		got.Attempt != 0 ||
 		got.MaxAttempts != 3 {
 		t.Errorf("unexpected task after migration: %+v", got)
+	}
+
+	if err := storage.MigrateDown(ctx, db, migrations.Files); err != nil {
+		t.Fatalf("migrate down 0009 on existing database: %v", err)
 	}
 
 	if err := storage.MigrateDown(ctx, db, migrations.Files); err != nil {

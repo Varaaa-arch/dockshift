@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"dockshift/internal/containerconfig"
 	authmiddleware "dockshift/internal/middleware"
 	"dockshift/internal/repository"
 	"dockshift/internal/service"
@@ -27,14 +28,17 @@ func NewAgentTaskHandler(
 }
 
 type pollTaskResponse struct {
-	TaskID         string `json:"task_id"`
-	DeploymentID   string `json:"deployment_id"`
-	ProjectID      string `json:"project_id"`
-	Kind           string `json:"kind"`
-	ImageTag       string `json:"image_tag"`
-	Attempt        int    `json:"attempt"`
-	LeaseToken     string `json:"lease_token"`
-	LeaseExpiresAt string `json:"lease_expires_at"`
+	TaskID                 string                 `json:"task_id"`
+	DeploymentID           string                 `json:"deployment_id"`
+	ProjectID              string                 `json:"project_id"`
+	Kind                   string                 `json:"kind"`
+	ImageTag               string                 `json:"image_tag"`
+	Attempt                int                    `json:"attempt"`
+	LeaseToken             string                 `json:"lease_token"`
+	LeaseExpiresAt         string                 `json:"lease_expires_at"`
+	DeploymentState        string                 `json:"deployment_state"`
+	DeploymentStateVersion uint64                 `json:"deployment_state_version"`
+	Config                 containerconfig.Config `json:"config"`
 }
 
 type renewTaskResponse struct {
@@ -81,14 +85,17 @@ func (h *AgentTaskHandler) Poll(
 	w.WriteHeader(http.StatusOK)
 
 	_ = json.NewEncoder(w).Encode(pollTaskResponse{
-		TaskID:         assignment.TaskID,
-		DeploymentID:   assignment.DeploymentID,
-		ProjectID:      assignment.ProjectID,
-		Kind:           string(assignment.Kind),
-		ImageTag:       assignment.ImageTag,
-		Attempt:        assignment.Attempt,
-		LeaseToken:     assignment.LeaseToken,
-		LeaseExpiresAt: formatLeaseExpiry(assignment.LeaseExpiresAt),
+		TaskID:                 assignment.TaskID,
+		DeploymentID:           assignment.DeploymentID,
+		ProjectID:              assignment.ProjectID,
+		Kind:                   string(assignment.Kind),
+		ImageTag:               assignment.ImageTag,
+		Attempt:                assignment.Attempt,
+		LeaseToken:             assignment.LeaseToken,
+		LeaseExpiresAt:         formatLeaseExpiry(assignment.LeaseExpiresAt),
+		DeploymentState:        string(assignment.DeploymentState),
+		DeploymentStateVersion: assignment.DeploymentStateVersion,
+		Config:                 assignment.Config,
 	})
 }
 

@@ -1,15 +1,22 @@
 # 17. Deployment State Reporting & Events — DockShift
 
-> **Status:** Diimplementasikan pada Phase 3.6 (`dockshift-server`)  
+> **Status:** Diimplementasikan pada Phase 3.6 (`dockshift-server`); diperluas pada Phase 4.3 (`dockshift-server` + `dockshift-agent`)
 > **Project:** DockShift  
-> **Scope:** Event deployment persisten, service reporting state, dan endpoint state agent  
-> **Tanggal:** 2026-12-31
+> **Scope:** Event deployment persisten, service reporting state, endpoint state agent; Phase 4.3 menambah pelaporan identitas container pada state `starting`
+> **Tanggal:** 2026-12-31 (diperbarui 2027-01-02)
 
 Dokumen ini menjelaskan kontrak internal dan HTTP Phase 3.6. Fase ini **tidak**
 menjalankan Docker, menarik image, membuat container, healthcheck, reverse
 proxy, menampilkan deployment log, menyediakan read API riwayat/status,
 menambah background sweeper, atau membangun orkestrasi rollback baru. Semua
 batasan tersebut berada di luar scope.
+
+Phase 4.3 memperluas kontrak pelaporan state secara **aditif**: agent dapat
+menyertakan `container_id` dan `container_name` pada laporan state `starting`
+untuk mempersistensikan identitas container hasil eksekusi. Agent Phase 4.3
+hanya melaporkan `pulling`, `starting`, dan `failed`; healthcheck, `active`,
+dan cutover tetap menjadi batas Phase 4.4–4.6 dan dijelaskan di
+`docs/22-container-configuration.md`.
 
 ---
 
@@ -81,9 +88,11 @@ trailing JSON):
 {
   "task_id": "task-...",
   "lease_token": "<64 hex chars>",
-  "state": "pulling",
-  "expected_version": 0,
-  "error_message": ""
+  "state": "starting",
+  "expected_version": 2,
+  "error_message": "",
+  "container_id": "container-id",
+  "container_name": "dockshift-project-...-dep-...-<hash12>"
 }
 ```
 
@@ -93,6 +102,15 @@ trailing JSON):
   di-trim, maksimal 1024 byte, UTF-8 valid, tanpa karakter kontrol. Nilai kosong
   untuk `failed` diganti default `"agent reported deployment failure"`.
   `error_message` pada state selain `failed` ditolak.
+- `container_id` dan `container_name` opsional dan **hanya** boleh dikirim
+  untuk `state: "starting"`. Keduanya harus dikirim berpasangan; ID harus
+  berupa identifier aman (alfanumerik awal, karakter `_ . -`, maksimal 256),
+  dan nama harus sama persis dengan nama container deterministik untuk
+  `project_id`/`deployment_id` deployment tersebut. Pelanggaran aturan ini
+  ditolak `400 Bad Request`. Identitas yang berbeda dari identitas yang sudah
+  tersimpan ditolak `409 Conflict`; pengulangan identitas yang sama
+  idempoten. Identitas tidak boleh dikirim pada `pulling`, `healthcheck`,
+  `active`, atau `failed`.
 - Node identity diambil **hanya** dari context middleware `RequireAgentToken`
   (`authmiddleware.NodeID(ctx)`), bukan dari body, query, atau path. Field
   `node_id` di body ditolak sebagai unknown field.
@@ -109,12 +127,18 @@ Response sukses `200 OK` (`Content-Type: application/json`,
 {
   "deployment_id": "dep-...",
   "task_id": "task-...",
-  "state": "pulling",
-  "state_version": 1
+  "state": "starting",
+  "state_version": 2,
+  "container_id": "container-id",
+  "container_name": "dockshift-project-...-dep-...-<hash12>"
 }
 ```
 
-Response tidak pernah memuat lease token, agent token, maupun `error_message`.
+`container_id` dan `container_name` memakai `omitempty`: response tanpa
+identitas container tetap berisi tepat empat field
+(`deployment_id`, `task_id`, `state`, `state_version`), sedangkan response
+dengan identitas menambahkan dua field tersebut. Response tidak pernah memuat
+lease token, agent token, maupun `error_message`.
 
 ### Validasi lease dan kepemilikan
 
@@ -136,9 +160,11 @@ maupun event.
 |---|---|
 | Token agent tidak ada/tidak valid, atau context node kosong | `401 Unauthorized` |
 | JSON tidak valid/unknown field/trailing body/body > 8 KiB/field wajib hilang/error_message tidak valid | `400 Bad Request` |
+| `container_id`/`container_name` tidak berpasangan, tidak valid, dikirim di luar state `starting`, atau nama tidak sesuai identitas deployment | `400 Bad Request` |
 | Task, deployment, atau project tidak ditemukan | `404 Not Found` |
 | Lease salah, task bukan milik node/deployment, task tidak `leased`, atau lease kedaluwarsa | `409 Conflict` |
 | Transisi tidak valid, state terminal, atau state khusus server | `409 Conflict` |
+| Identitas container berbeda dari identitas yang sudah tersimpan | `409 Conflict` |
 | `expected_version` stale/future, receipt event konflik, cutover deployment normal/rollback tidak valid | `409 Conflict` |
 | Service/repository belum dikonfigurasi atau database busy | `503 Service Unavailable` |
 | Error internal lainnya | `500 Internal Server Error` |
@@ -154,17 +180,21 @@ pernah disertakan dalam pesan error.
 (`internal/service/deployment_state.go`) menjalankan seluruh alur dalam **satu
 transaksi SQLite** melalui `DeploymentEventRepository.WithTransaction`:
 
-1. Validasi input dan normalisasi `error_message` (sebelum menyentuh DB).
+1. Validasi input, normalisasi `error_message`, dan validasi bentuk pasangan
+   identitas container (sebelum menyentuh DB).
 2. Buka transaksi dan baca task, deployment, serta project.
-3. Validasi kepemilikan task/deployment/project dan state yang boleh
-   dilaporkan agent.
+3. Validasi kepemilikan task/deployment/project, validasi identitas container
+   terhadap `project_id`/`deployment_id` dan identitas tersimpan, lalu
+   validasi state yang boleh dilaporkan agent.
 4. Cek receipt event pada `expected_version + 1` untuk replay (lihat bagian 4).
 5. Validasi lease task (status `leased`, token, expiry, node).
 6. Terapkan transisi dengan state machine bersama
    `deployment.Snapshot.Apply` melalui
    `DeploymentRepository.ApplyStateTransition` (`internal/repository/deployment.go`),
    termasuk optimistic concurrency `expected_version` dan timestamp clock
-   service. Tidak ada tabel aturan transisi duplikat di service.
+   service. Tidak ada tabel aturan transisi duplikat di service. Identitas
+   container dipersistensikan ke kolom `deployments.container_id` dan
+   `deployments.container_name`.
 7. Jika state berubah:
    - tulis event deployment dengan `from_state`, `to_state`, `state_version`,
      `task_id`, `node_id`, `lease_token_hash`, timestamp, dan `error_message`;
@@ -174,7 +204,10 @@ transaksi SQLite** melalui `DeploymentEventRepository.WithTransaction`:
      lease.
 8. Jika state sama (same-state report): tidak ada event/versi baru; lease
    diperpanjang untuk state in-progress, atau task diselesaikan/digagalkan untuk
-   `active`/`failed`, semuanya tetap dalam transaksi.
+   `active`/`failed`, semuanya tetap dalam transaksi. Same-state `starting`
+   dengan identitas container mempersistensikan identitas tersebut tanpa
+   menaikkan `state_version` dan tetap memperpanjang lease; identitas yang sama
+   pada retry bersifat idempoten.
 
 Jika salah satu langkah gagal, seluruh perubahan state deployment, event,
 pointer aktif, transisi source rollback, dan task di-rollback.
@@ -239,12 +272,14 @@ dengan versi tersebut. Replay dideteksi dengan mencari event pada
   tersimpan (berbeda → conflict `409`).
 
 Replay mengembalikan `200 OK` dengan response yang sama seperti penerapan
-pertama, tanpa menaikkan `state_version`, tanpa menulis event, tanpa mengubah
+pertama, termasuk identitas container yang sudah tersimpan (jika ada), tanpa
+menaikkan `state_version`, tanpa menulis event, tanpa mengubah
 deployment/task/project, dan tanpa memperpanjang lease task. Pemeriksaan replay
 dilakukan sebelum validasi lease saat ini agar retry report terminal
 (`active`/`failed`) tetap aman walaupun penerapan pertama sudah membersihkan
 lease task; kepemilikan tetap dibuktikan lewat hash lease token di receipt
-event.
+event. Validasi bentuk dan kecocokan identitas container tetap dilakukan
+sebelum pemeriksaan replay.
 
 Replay event nonterminal juga tidak memperpanjang lease. Agent yang masih
 membutuhkan lease harus memanggil endpoint renew task
@@ -264,6 +299,9 @@ Aturan retry:
   `pulling` dengan `expected_version` sekarang) bukan replay event: tidak
   menaikkan versi, tidak menambah event, tetapi tetap memvalidasi lease dan
   memperpanjang lease (atau menyelesaikan task untuk `active`/`failed`).
+  Same-state `starting` dengan pasangan `container_id`/`container_name` yang
+  sama mempersistensikan/mengonfirmasi identitas container dan memperpanjang
+  lease; identitas berbeda ditolak `409 Conflict`.
 - Retry dengan state berbeda pada `expected_version` yang sama, token berbeda,
   atau `error_message` berbeda untuk `failed` ditolak `409 Conflict`.
 - Concurrency: SQLite single-writer membuat dua report identik berjalan
@@ -275,12 +313,16 @@ Aturan retry:
 
 ## 5. Batasan & Known Limitations
 
-- Tidak ada Docker execution, image pull, container, healthcheck nyata, reverse
-  proxy, deployment log, read API status/riwayat, frontend, atau background
-  sweeper.
+- Kontrak pelaporan state sendiri tidak menjalankan Docker, image pull,
+  container, healthcheck nyata, reverse proxy, deployment log, read API
+  status/riwayat, frontend, atau background sweeper.
+- Agent Phase 4.3 hanya melaporkan `pulling`, `starting`, dan `failed`.
+  Setelah container berhasil di-start, agent melaporkan same-state `starting`
+  dengan identitas container dan tidak melaporkan `healthcheck`, `active`,
+  atau sukses cutover; fase pasca-start menunggu Phase 4.4–4.6.
 - Orkestrasi pembuatan rollback (Phase 3.7) di luar scope; Phase 3.6 hanya
   menangani cutover saat report `active` untuk deployment rollback yang sudah
-  ada.
+  ada, dan Phase 4.3 tidak melakukan cutover/aktivasi rollback.
 - Event append-only belum memiliki API pembacaan publik.
 - Replay event nonterminal tidak memperpanjang lease; agent wajib memanggil
   endpoint `/renew` sendiri bila masih membutuhkan lease.
@@ -314,3 +356,12 @@ Aturan retry:
 - `internal/integration/deployment_event_migration_test.go`: skema/constraint/
   index/FK migrasi 0007, down/up, upgrade database 0006, reopen SQLite,
   persistensi dan replay setelah reopen, serta kontrak repository event.
+- `internal/integration/container_config_test.go`: persistensi identitas
+  container pada same-state `starting`, replay yang mengembalikan identitas
+  tersimpan, perpanjangan lease, konflik identitas, identitas pada transisi
+  `starting`, serta deployment aktif lama tidak berubah.
+- `internal/integration/deployment_state_identity_http_test.go`: kontrak HTTP
+  identitas container (response 4 field tanpa identitas dan 6 field dengan
+  identitas, `400` untuk identitas invalid/parsial/nama salah, `409` untuk
+  konflik, replay `200` mengembalikan identitas, `no-store`, tanpa kebocoran
+  kredensial, jumlah event/versi stabil).

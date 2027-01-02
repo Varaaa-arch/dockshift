@@ -416,8 +416,18 @@ func TestDeploymentEventsMigrationFreshSchemaAndDown(t *testing.T) {
 
 	assertForeignKeyCheckEmpty(t, db)
 
-	// Roll back migration 0008 (deployment_logs) first so we can test
-	// the 0007 down migration in isolation.
+	// Roll back migration 0009 (container configuration) first so the
+	// 0008/0007 down migrations run in order.
+	if err := storage.MigrateDown(
+		ctx,
+		db,
+		migrations.Files,
+	); err != nil {
+		t.Fatalf("migrate down 0009: %v", err)
+	}
+
+	// Roll back migration 0008 (deployment_logs) so we can test the
+	// 0007 down migration in isolation.
 	if err := storage.MigrateDown(
 		ctx,
 		db,
@@ -492,9 +502,9 @@ func TestDeploymentEventsMigrationFreshSchemaAndDown(t *testing.T) {
 		t.Fatalf("read latest migration version after reapply: %v", err)
 	}
 	// MigrateUp applies all pending migrations, so after reapply the
-	// latest version is 8 (the deployment_logs migration).
-	if latestVersion != 8 {
-		t.Errorf("latest migration version after reapply = %d, want 8", latestVersion)
+	// latest version is 9 (the container configuration migration).
+	if latestVersion != 9 {
+		t.Errorf("latest migration version after reapply = %d, want 9", latestVersion)
 	}
 	if count := countTestRows(t, db, "deployment_events"); count != 0 {
 		t.Errorf("deployment_events after reapply = %d, want 0", count)
@@ -818,9 +828,9 @@ func TestDeploymentEventsMigrationUpgradeExistingDatabaseAndReopen(t *testing.T)
 	}
 
 	createTestNode(t, db, "node-1")
-	createTestProject(t, db, "project-1", "node-1", "app-1")
+	createLegacyMigrationProject(t, db, "project-1", "node-1", "app-1")
 	deployments := repository.NewDeploymentRepository(db)
-	createTestDeployment(t, deployments, repository.Deployment{
+	createLegacyMigrationDeployment(t, db, repository.Deployment{
 		ID:        "deploy-1",
 		ProjectID: "project-1",
 		ImageTag:  "v1",
@@ -858,9 +868,9 @@ func TestDeploymentEventsMigrationUpgradeExistingDatabaseAndReopen(t *testing.T)
 		db.Close()
 		t.Fatalf("read latest migration version: %v", err)
 	}
-	if latestVersion != 8 {
+	if latestVersion != 9 {
 		db.Close()
-		t.Fatalf("latest migration version = %d, want 8", latestVersion)
+		t.Fatalf("latest migration version = %d, want 9", latestVersion)
 	}
 	if count := countTestRows(t, db, "deployments"); count != 1 {
 		db.Close()

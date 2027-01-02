@@ -8,8 +8,10 @@ import (
 	"strings"
 	"time"
 
+	"dockshift/internal/containerconfig"
 	"dockshift/internal/deployment"
 	"dockshift/internal/repository"
+	"dockshift/internal/security"
 	"dockshift/internal/task"
 )
 
@@ -40,27 +42,48 @@ func WithAgentTaskLeaseDuration(
 	}
 }
 
+// WithAgentTaskEnvConfig enables claim-time environment variable loading
+// and decryption for polled deployment tasks. Production callers should
+// wire both the repository and the server encryptor. When this option is
+// omitted, polled tasks carry no environment variables.
+func WithAgentTaskEnvConfig(
+	envVars *repository.EnvVarRepository,
+	encryptor *security.Encryptor,
+) AgentTaskServiceOption {
+	return func(s *AgentTaskService) {
+		s.envVars = envVars
+		s.encryptor = encryptor
+	}
+}
+
 // AgentTaskService coordinates polling, lease renewal, fencing, and
 // recovery of persistent agent tasks.
 type AgentTaskService struct {
 	tasks         *repository.AgentTaskRepository
 	deployments   *repository.DeploymentRepository
 	projects      *repository.ProjectRepository
+	envVars       *repository.EnvVarRepository
+	encryptor     *security.Encryptor
 	now           func() time.Time
 	leaseDuration time.Duration
 }
 
 // AgentTaskAssignment is the workload returned to an agent after a
-// successful claim. It intentionally carries no environment variables.
+// successful claim. Config contains the validated, translated project
+// container configuration, including claim-time decrypted environment
+// values; callers must treat it as secret material and never log it.
 type AgentTaskAssignment struct {
-	TaskID         string
-	DeploymentID   string
-	ProjectID      string
-	Kind           deployment.Kind
-	ImageTag       string
-	Attempt        int
-	LeaseToken     string
-	LeaseExpiresAt string
+	TaskID                 string
+	DeploymentID           string
+	ProjectID              string
+	Kind                   deployment.Kind
+	ImageTag               string
+	Attempt                int
+	LeaseToken             string
+	LeaseExpiresAt         string
+	DeploymentState        deployment.State
+	DeploymentStateVersion uint64
+	Config                 containerconfig.Config
 }
 
 func NewAgentTaskService(
@@ -167,15 +190,29 @@ func (s *AgentTaskService) Poll(
 				)
 			}
 
+			config, err := s.buildTaskConfig(
+				ctx,
+				tx,
+				project,
+				deploymentRecord.ID,
+				deploymentRecord.ImageTag,
+			)
+			if err != nil {
+				return err
+			}
+
 			assignment = &AgentTaskAssignment{
-				TaskID:         claimed.ID,
-				DeploymentID:   claimed.DeploymentID,
-				ProjectID:      project.ID,
-				Kind:           deploymentRecord.Kind,
-				ImageTag:       deploymentRecord.ImageTag,
-				Attempt:        claimed.Attempt,
-				LeaseToken:     claimed.LeaseToken.String,
-				LeaseExpiresAt: claimed.LeaseExpiresAt.String,
+				TaskID:                 claimed.ID,
+				DeploymentID:           claimed.DeploymentID,
+				ProjectID:              project.ID,
+				Kind:                   deploymentRecord.Kind,
+				ImageTag:               deploymentRecord.ImageTag,
+				Attempt:                claimed.Attempt,
+				LeaseToken:             claimed.LeaseToken.String,
+				LeaseExpiresAt:         claimed.LeaseExpiresAt.String,
+				DeploymentState:        deploymentRecord.State,
+				DeploymentStateVersion: deploymentRecord.StateVersion,
+				Config:                 config,
 			}
 
 			return nil
@@ -186,6 +223,109 @@ func (s *AgentTaskService) Poll(
 	}
 
 	return assignment, nil
+}
+
+func (s *AgentTaskService) buildTaskConfig(
+	ctx context.Context,
+	tx *sql.Tx,
+	project *repository.Project,
+	deploymentID string,
+	imageTag string,
+) (containerconfig.Config, error) {
+	ports, err := containerconfig.ParsePortsJSON(project.PortsJSON)
+	if err != nil {
+		return containerconfig.Config{}, fmt.Errorf(
+			"project %q ports configuration: %w",
+			project.ID,
+			err,
+		)
+	}
+	ports, err = containerconfig.EffectivePorts(ports, project.ContainerPort)
+	if err != nil {
+		return containerconfig.Config{}, fmt.Errorf(
+			"project %q ports configuration: %w",
+			project.ID,
+			err,
+		)
+	}
+
+	volumes, err := containerconfig.ParseVolumesJSON(project.VolumesJSON)
+	if err != nil {
+		return containerconfig.Config{}, fmt.Errorf(
+			"project %q volumes configuration: %w",
+			project.ID,
+			err,
+		)
+	}
+
+	if (s.envVars == nil) != (s.encryptor == nil) {
+		return containerconfig.Config{}, errors.New(
+			"agent task environment configuration is incomplete",
+		)
+	}
+
+	env := make([]containerconfig.EnvVar, 0)
+	if s.envVars != nil && s.encryptor != nil {
+		records, err := s.envVars.WithTx(tx).ListByProjectID(
+			ctx,
+			project.ID,
+		)
+		if err != nil {
+			return containerconfig.Config{}, fmt.Errorf(
+				"list environment variables for project %q: %w",
+				project.ID,
+				err,
+			)
+		}
+		env = make([]containerconfig.EnvVar, 0, len(records))
+		for _, record := range records {
+			value, err := s.encryptor.Decrypt(record.ValueEncrypted)
+			if err != nil {
+				return containerconfig.Config{}, fmt.Errorf(
+					"decrypt environment variable %q: %w",
+					record.KeyName,
+					err,
+				)
+			}
+			env = append(env, containerconfig.EnvVar{
+				Key:   record.KeyName,
+				Value: value,
+			})
+		}
+	}
+
+	config := containerconfig.Config{
+		ImageRepo:        project.ImageRepo,
+		Env:              env,
+		Ports:            ports,
+		Volumes:          volumes,
+		CPULimitNano:     project.CPULimitNano,
+		MemoryLimitBytes: project.MemoryLimitBytes,
+	}
+	if err := containerconfig.ValidateConfig(config); err != nil {
+		return containerconfig.Config{}, fmt.Errorf(
+			"project %q container configuration: %w",
+			project.ID,
+			err,
+		)
+	}
+	if _, err := containerconfig.ComposeImage(
+		config.ImageRepo,
+		imageTag,
+	); err != nil {
+		return containerconfig.Config{}, fmt.Errorf(
+			"deployment image configuration: %w",
+			err,
+		)
+	}
+	if err := containerconfig.ValidateIdentityFields(
+		project.ID,
+		deploymentID,
+	); err != nil {
+		return containerconfig.Config{}, err
+	}
+
+	return config, nil
 }
 
 // Renew extends a node's active lease and returns the updated task.

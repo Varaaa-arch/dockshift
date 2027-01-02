@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"dockshift/internal/containerconfig"
 	"dockshift/internal/deployment"
 )
 
@@ -49,13 +50,16 @@ func (e *HTTPError) Error() string {
 // The lease token is kept separately in TaskClaim so it is not passed to
 // task processors accidentally.
 type Task struct {
-	TaskID         string    `json:"task_id"`
-	DeploymentID   string    `json:"deployment_id"`
-	ProjectID      string    `json:"project_id"`
-	Kind           string    `json:"kind"`
-	ImageTag       string    `json:"image_tag"`
-	Attempt        int       `json:"attempt"`
-	LeaseExpiresAt time.Time `json:"-"`
+	TaskID                 string                 `json:"task_id"`
+	DeploymentID           string                 `json:"deployment_id"`
+	ProjectID              string                 `json:"project_id"`
+	Kind                   string                 `json:"kind"`
+	ImageTag               string                 `json:"image_tag"`
+	Attempt                int                    `json:"attempt"`
+	LeaseExpiresAt         time.Time              `json:"-"`
+	DeploymentState        string                 `json:"deployment_state"`
+	DeploymentStateVersion uint64                 `json:"deployment_state_version"`
+	Config                 containerconfig.Config `json:"config"`
 }
 
 // TaskClaim is a claimed task plus its fencing lease credential.
@@ -72,14 +76,18 @@ type StateReportRequest struct {
 	State           string `json:"state"`
 	ExpectedVersion uint64 `json:"expected_version"`
 	ErrorMessage    string `json:"error_message"`
+	ContainerID     string `json:"container_id,omitempty"`
+	ContainerName   string `json:"container_name,omitempty"`
 }
 
 // StateReportResult is the response from the deployment state endpoint.
 type StateReportResult struct {
-	DeploymentID string `json:"deployment_id"`
-	TaskID       string `json:"task_id"`
-	State        string `json:"state"`
-	StateVersion uint64 `json:"state_version"`
+	DeploymentID  string `json:"deployment_id"`
+	TaskID        string `json:"task_id"`
+	State         string `json:"state"`
+	StateVersion  uint64 `json:"state_version"`
+	ContainerID   string `json:"container_id,omitempty"`
+	ContainerName string `json:"container_name,omitempty"`
 }
 
 // LogEntry is one deployment log entry accepted by the server.
@@ -332,14 +340,17 @@ func (c *HTTPClient) Heartbeat(ctx context.Context) error {
 }
 
 type pollTaskWire struct {
-	TaskID         string `json:"task_id"`
-	DeploymentID   string `json:"deployment_id"`
-	ProjectID      string `json:"project_id"`
-	Kind           string `json:"kind"`
-	ImageTag       string `json:"image_tag"`
-	Attempt        int    `json:"attempt"`
-	LeaseToken     string `json:"lease_token"`
-	LeaseExpiresAt string `json:"lease_expires_at"`
+	TaskID                 string                  `json:"task_id"`
+	DeploymentID           string                  `json:"deployment_id"`
+	ProjectID              string                  `json:"project_id"`
+	Kind                   string                  `json:"kind"`
+	ImageTag               string                  `json:"image_tag"`
+	Attempt                int                     `json:"attempt"`
+	LeaseToken             string                  `json:"lease_token"`
+	LeaseExpiresAt         string                  `json:"lease_expires_at"`
+	DeploymentState        string                  `json:"deployment_state"`
+	DeploymentStateVersion *uint64                 `json:"deployment_state_version"`
+	Config                 *containerconfig.Config `json:"config"`
 }
 
 // PollTask calls POST /api/v1/agent/tasks/poll. HTTP 204 means no task
@@ -393,6 +404,40 @@ func (c *HTTPClient) PollTask(
 		)
 	}
 
+	if _, err := deployment.ParseState(payload.DeploymentState); err != nil {
+		return nil, fmt.Errorf(
+			"%w: poll response has invalid deployment_state",
+			ErrUnexpectedResponse,
+		)
+	}
+	if payload.DeploymentStateVersion == nil {
+		return nil, fmt.Errorf(
+			"%w: poll response missing deployment_state_version",
+			ErrUnexpectedResponse,
+		)
+	}
+	if payload.Config == nil {
+		return nil, fmt.Errorf(
+			"%w: poll response missing config",
+			ErrUnexpectedResponse,
+		)
+	}
+	if err := containerconfig.ValidateConfig(*payload.Config); err != nil {
+		return nil, fmt.Errorf(
+			"%w: poll response has invalid config",
+			ErrUnexpectedResponse,
+		)
+	}
+	if _, err := containerconfig.ComposeImage(
+		payload.Config.ImageRepo,
+		payload.ImageTag,
+	); err != nil {
+		return nil, fmt.Errorf(
+			"%w: poll response has invalid image configuration",
+			ErrUnexpectedResponse,
+		)
+	}
+
 	expiresAt, err := parseLeaseExpiry(payload.LeaseExpiresAt)
 	if err != nil {
 		return nil, fmt.Errorf(
@@ -403,13 +448,16 @@ func (c *HTTPClient) PollTask(
 
 	return &TaskClaim{
 		Task: Task{
-			TaskID:         payload.TaskID,
-			DeploymentID:   payload.DeploymentID,
-			ProjectID:      payload.ProjectID,
-			Kind:           payload.Kind,
-			ImageTag:       payload.ImageTag,
-			Attempt:        payload.Attempt,
-			LeaseExpiresAt: expiresAt,
+			TaskID:                 payload.TaskID,
+			DeploymentID:           payload.DeploymentID,
+			ProjectID:              payload.ProjectID,
+			Kind:                   payload.Kind,
+			ImageTag:               payload.ImageTag,
+			Attempt:                payload.Attempt,
+			LeaseExpiresAt:         expiresAt,
+			DeploymentState:        payload.DeploymentState,
+			DeploymentStateVersion: *payload.DeploymentStateVersion,
+			Config:                 *payload.Config,
 		},
 		LeaseToken: payload.LeaseToken,
 	}, nil
@@ -519,6 +567,28 @@ func (c *HTTPClient) ReportDeploymentState(
 		result.TaskID != request.TaskID {
 		return nil, fmt.Errorf(
 			"%w: state response does not match request",
+			ErrUnexpectedResponse,
+		)
+	}
+	if (result.ContainerID == "") != (result.ContainerName == "") {
+		return nil, fmt.Errorf(
+			"%w: state response has incomplete container identity",
+			ErrUnexpectedResponse,
+		)
+	}
+	if request.ContainerID != "" &&
+		result.ContainerID != "" &&
+		result.ContainerID != request.ContainerID {
+		return nil, fmt.Errorf(
+			"%w: state response container identity does not match request",
+			ErrUnexpectedResponse,
+		)
+	}
+	if request.ContainerName != "" &&
+		result.ContainerName != "" &&
+		result.ContainerName != request.ContainerName {
+		return nil, fmt.Errorf(
+			"%w: state response container identity does not match request",
 			ErrUnexpectedResponse,
 		)
 	}

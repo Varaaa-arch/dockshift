@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"dockshift/internal/containerconfig"
 	"dockshift/internal/repository"
 )
 
@@ -60,6 +61,37 @@ func (s *ProjectService) Create(
 	if project.HealthcheckTimeoutSec < 1 ||
 		!strings.HasPrefix(project.HealthcheckPath, "/") {
 		return ErrInvalidHealthcheck
+	}
+
+	if err := containerconfig.ValidateImageRepo(project.ImageRepo); err != nil {
+		return err
+	}
+
+	ports, err := containerconfig.ParsePortsJSON(project.PortsJSON)
+	if err != nil {
+		return err
+	}
+	portsJSON, err := containerconfig.MarshalPortsJSON(ports)
+	if err != nil {
+		return err
+	}
+	project.PortsJSON = portsJSON
+
+	volumes, err := containerconfig.ParseVolumesJSON(project.VolumesJSON)
+	if err != nil {
+		return err
+	}
+	volumesJSON, err := containerconfig.MarshalVolumesJSON(volumes)
+	if err != nil {
+		return err
+	}
+	project.VolumesJSON = volumesJSON
+
+	if err := containerconfig.ValidateLimits(
+		project.CPULimitNano,
+		project.MemoryLimitBytes,
+	); err != nil {
+		return err
 	}
 
 	if err := s.projects.Create(ctx, project); err != nil {

@@ -98,6 +98,8 @@ func TestDeploymentLifecycleMigrationFreshSchema(t *testing.T) {
 		"created_at",
 		"started_at",
 		"finished_at",
+		"container_id",
+		"container_name",
 	}
 
 	rows, err := db.QueryContext(ctx, `
@@ -900,6 +902,14 @@ func TestDeploymentLifecycleMigrationDownFromPopulatedDatabase(t *testing.T) {
 		db,
 		migrations.Files,
 	); err != nil {
+		t.Fatalf("migrate down 0009: %v", err)
+	}
+
+	if err := storage.MigrateDown(
+		ctx,
+		db,
+		migrations.Files,
+	); err != nil {
 		t.Fatalf("migrate down 0008: %v", err)
 	}
 
@@ -1200,6 +1210,10 @@ func TestDeploymentLifecycleMigrationDownFailsSafelyOnSharedPredecessor(
 	}
 
 	if err := storage.MigrateDown(ctx, db, migrations.Files); err != nil {
+		t.Fatalf("migrate down 0009: %v", err)
+	}
+
+	if err := storage.MigrateDown(ctx, db, migrations.Files); err != nil {
 		t.Fatalf("migrate down 0008: %v", err)
 	}
 
@@ -1289,19 +1303,20 @@ func TestDeploymentLifecycleMigrationDownFailsSafelyOnSharedPredecessor(
 		t.Errorf("deployment count after failed down = %d, want 3", rowCount)
 	}
 
-	project, err := repository.NewProjectRepository(db).FindByID(
-		ctx,
-		"project-1",
-	)
-	if err != nil {
-		t.Fatalf("find project after failed down: %v", err)
+	var activeDeploymentID sql.NullString
+	if err := db.QueryRowContext(ctx, `
+		SELECT active_deployment_id
+		FROM projects
+		WHERE id = 'project-1'
+	`).Scan(&activeDeploymentID); err != nil {
+		t.Fatalf("read project active pointer after failed down: %v", err)
 	}
 
-	if !project.ActiveDeploymentID.Valid ||
-		project.ActiveDeploymentID.String != "deploy-2" {
+	if !activeDeploymentID.Valid ||
+		activeDeploymentID.String != "deploy-2" {
 		t.Errorf(
 			"project active pointer after failed down = %+v, want deploy-2",
-			project.ActiveDeploymentID,
+			activeDeploymentID,
 		)
 	}
 
