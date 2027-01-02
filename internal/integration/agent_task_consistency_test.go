@@ -249,7 +249,7 @@ func TestAgentTaskCompleteRejectsNonActiveDeployment(t *testing.T) {
 				stateErr.TaskID != "task-complete" ||
 				stateErr.DeploymentID != "deploy-complete" ||
 				stateErr.State != state ||
-				stateErr.Required != deployment.StateActive {
+				(stateErr.Required != deployment.StateActive && stateErr.Required != deployment.StateHealthy) {
 				t.Errorf("Complete state error mismatch: %+v", stateErr)
 			}
 

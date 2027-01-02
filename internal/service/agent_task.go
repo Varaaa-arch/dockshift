@@ -258,6 +258,20 @@ func (s *AgentTaskService) buildTaskConfig(
 		)
 	}
 
+	healthcheck, err := containerconfig.ResolveProjectHealthcheck(
+		project.HealthcheckJSON,
+		project.HealthcheckPath,
+		project.HealthcheckTimeoutSec,
+		project.ContainerPort,
+	)
+	if err != nil {
+		return containerconfig.Config{}, fmt.Errorf(
+			"project %q healthcheck configuration: %w",
+			project.ID,
+			err,
+		)
+	}
+
 	if (s.envVars == nil) != (s.encryptor == nil) {
 		return containerconfig.Config{}, errors.New(
 			"agent task environment configuration is incomplete",
@@ -301,6 +315,7 @@ func (s *AgentTaskService) buildTaskConfig(
 		Volumes:          volumes,
 		CPULimitNano:     project.CPULimitNano,
 		MemoryLimitBytes: project.MemoryLimitBytes,
+		Healthcheck:      healthcheck,
 	}
 	if err := containerconfig.ValidateConfig(config); err != nil {
 		return containerconfig.Config{}, fmt.Errorf(

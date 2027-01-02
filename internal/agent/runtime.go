@@ -583,6 +583,7 @@ func (s *taskSession) ReportState(
 	}
 
 	if result.State == string(deployment.StateActive) ||
+		result.State == string(deployment.StateHealthy) ||
 		result.State == string(deployment.StateFailed) {
 		s.markTerminal()
 	}

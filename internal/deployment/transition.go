@@ -31,6 +31,11 @@ var transitionTable = map[State]map[State]transitionRule{
 		StateFailed:      {allowedSources: agentOrServerSources},
 	},
 	StateHealthcheck: {
+		StateHealthy: {allowedSources: agentOrServerSources},
+		StateActive:  {allowedSources: agentOrServerSources},
+		StateFailed:  {allowedSources: agentOrServerSources},
+	},
+	StateHealthy: {
 		StateActive: {allowedSources: agentOrServerSources},
 		StateFailed: {allowedSources: agentOrServerSources},
 	},

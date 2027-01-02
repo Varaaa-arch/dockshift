@@ -13,6 +13,7 @@ const (
 	StatePulling     State = "pulling"
 	StateStarting    State = "starting"
 	StateHealthcheck State = "healthcheck"
+	StateHealthy     State = "healthy"
 	StateActive      State = "active"
 	StateFailed      State = "failed"
 	StateRolledBack  State = "rolled_back"
@@ -121,6 +122,7 @@ func (s State) IsValid() bool {
 		StatePulling,
 		StateStarting,
 		StateHealthcheck,
+		StateHealthy,
 		StateActive,
 		StateFailed,
 		StateRolledBack:
@@ -143,7 +145,8 @@ func (s State) IsInProgress() bool {
 	case StateQueued,
 		StatePulling,
 		StateStarting,
-		StateHealthcheck:
+		StateHealthcheck,
+		StateHealthy:
 		return true
 	default:
 		return false

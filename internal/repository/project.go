@@ -18,6 +18,7 @@ type Project struct {
 	Domain                string
 	HealthcheckPath       string
 	HealthcheckTimeoutSec int
+	HealthcheckJSON       string
 	CreatedAt             string
 	ActiveDeploymentID    sql.NullString
 	VolumesJSON           string
@@ -69,6 +70,20 @@ func (r *ProjectRepository) Create(
 		return err
 	}
 
+	healthcheck, err := containerconfig.ResolveProjectHealthcheck(
+		project.HealthcheckJSON,
+		project.HealthcheckPath,
+		project.HealthcheckTimeoutSec,
+		project.ContainerPort,
+	)
+	if err != nil {
+		return err
+	}
+	healthcheckJSON, err := containerconfig.MarshalHealthcheckJSON(healthcheck)
+	if err != nil {
+		return err
+	}
+
 	_, err = r.db.ExecContext(ctx, `
 		INSERT INTO projects (
 			id,
@@ -80,12 +95,13 @@ func (r *ProjectRepository) Create(
 			domain,
 			healthcheck_path,
 			healthcheck_timeout_sec,
+			healthcheck_json,
 			volumes_json,
 			ports_json,
 			cpu_limit_nano,
 			memory_limit_bytes
 		)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		strings.TrimSpace(project.ID),
 		strings.TrimSpace(project.NodeID),
@@ -96,6 +112,7 @@ func (r *ProjectRepository) Create(
 		strings.TrimSpace(project.Domain),
 		project.HealthcheckPath,
 		project.HealthcheckTimeoutSec,
+		healthcheckJSON,
 		volumesJSON,
 		portsJSON,
 		project.CPULimitNano,
@@ -120,6 +137,7 @@ func (r *ProjectRepository) FindByID(
 			domain,
 			healthcheck_path,
 			healthcheck_timeout_sec,
+			healthcheck_json,
 			created_at,
 			active_deployment_id,
 			volumes_json,
@@ -148,6 +166,7 @@ func (r *ProjectRepository) FindByName(
 			domain,
 			healthcheck_path,
 			healthcheck_timeout_sec,
+			healthcheck_json,
 			created_at,
 			active_deployment_id,
 			volumes_json,
@@ -176,6 +195,7 @@ func (r *ProjectRepository) ListByNodeID(
 			domain,
 			healthcheck_path,
 			healthcheck_timeout_sec,
+			healthcheck_json,
 			created_at,
 			active_deployment_id,
 			volumes_json,
@@ -224,6 +244,7 @@ func scanProject(row interface {
 		&project.Domain,
 		&project.HealthcheckPath,
 		&project.HealthcheckTimeoutSec,
+		&project.HealthcheckJSON,
 		&project.CreatedAt,
 		&project.ActiveDeploymentID,
 		&project.VolumesJSON,

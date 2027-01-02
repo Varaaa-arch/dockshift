@@ -1,6 +1,7 @@
 package integration_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"reflect"
@@ -1073,5 +1074,105 @@ func TestDeploymentStateHTTPUnavailableService(t *testing.T) {
 		lease.DeploymentID,
 	); len(events) != 0 {
 		t.Errorf("unavailable report created events: %d", len(events))
+	}
+}
+
+func TestDeploymentStateHTTPHealthcheckToHealthyAndStaleTerminalReports(t *testing.T) {
+	env := setupAgentTaskHTTPServer(t)
+	lease := createHTTPLeasedTask(t, env, "task-http-healthy", "deploy-http-healthy", "project-1", "node-1")
+
+	steps := []struct {
+		state   deployment.State
+		version uint64
+	}{
+		{state: deployment.StatePulling, version: 0},
+		{state: deployment.StateStarting, version: 1},
+		{state: deployment.StateHealthcheck, version: 2},
+		{state: deployment.StateHealthy, version: 3},
+	}
+	for _, step := range steps {
+		status, _, body := postDeploymentState(t, env, lease.DeploymentID, env.tokens["node-1"], marshalStateBody(t, map[string]any{
+			"task_id":          lease.TaskID,
+			"lease_token":      lease.LeaseToken,
+			"state":            string(step.state),
+			"expected_version": step.version,
+		}))
+		if status != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", step.state, status, string(body))
+		}
+	}
+
+	// Duplicate/stale report after healthy must not corrupt state.
+	status, _, _ := postDeploymentState(t, env, lease.DeploymentID, env.tokens["node-1"], marshalStateBody(t, map[string]any{
+		"task_id":          lease.TaskID,
+		"lease_token":      lease.LeaseToken,
+		"state":            "healthy",
+		"expected_version": 3,
+	}))
+	if status == http.StatusOK {
+		// idempotent replay accepted
+	} else if status != http.StatusConflict && status != http.StatusGone {
+		t.Fatalf("duplicate healthy status=%d, want ok/conflict/gone", status)
+	}
+
+	// Late failed after healthy must not mutate state.
+	status, _, _ = postDeploymentState(t, env, lease.DeploymentID, env.tokens["node-1"], marshalStateBody(t, map[string]any{
+		"task_id":          lease.TaskID,
+		"lease_token":      lease.LeaseToken,
+		"state":            "failed",
+		"expected_version": 4,
+		"error_message":    "late failure",
+	}))
+	if status != http.StatusConflict && status != http.StatusGone && status != http.StatusBadRequest {
+		t.Fatalf("late failed status=%d, want conflict/gone/bad request", status)
+	}
+
+	record, err := env.deployments.FindByID(context.Background(), lease.DeploymentID)
+	if err != nil {
+		t.Fatalf("FindByID: %v", err)
+	}
+	if record.State != deployment.StateHealthy {
+		t.Fatalf("state=%s want healthy", record.State)
+	}
+	if record.StateVersion != 4 {
+		t.Fatalf("version=%d want 4", record.StateVersion)
+	}
+}
+
+func TestDeploymentStateHTTPHealthcheckFailure(t *testing.T) {
+	env := setupAgentTaskHTTPServer(t)
+	lease := createHTTPLeasedTask(t, env, "task-http-hc-fail", "deploy-http-hc-fail", "project-1", "node-1")
+	for _, step := range []struct {
+		state   string
+		version uint64
+		msg     string
+	}{
+		{state: "pulling", version: 0},
+		{state: "starting", version: 1},
+		{state: "healthcheck", version: 2},
+		{state: "failed", version: 3, msg: "http health check unexpected status: got 500 want 200"},
+	} {
+		payload := map[string]any{"task_id": lease.TaskID, "lease_token": lease.LeaseToken, "state": step.state, "expected_version": step.version}
+		if step.msg != "" {
+			payload["error_message"] = step.msg
+		}
+		status, _, body := postDeploymentState(t, env, lease.DeploymentID, env.tokens["node-1"], marshalStateBody(t, map[string]any(payload)))
+		if status != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", step.state, status, string(body))
+		}
+	}
+	// duplicate/stale failed report must not corrupt state
+	status, _, _ := postDeploymentState(t, env, lease.DeploymentID, env.tokens["node-1"], marshalStateBody(t, map[string]any{
+		"task_id": lease.TaskID, "lease_token": lease.LeaseToken, "state": "failed", "expected_version": 4, "error_message": "http health check unexpected status: got 500 want 200",
+	}))
+	if status != http.StatusOK && status != http.StatusConflict && status != http.StatusGone {
+		t.Fatalf("duplicate failed status=%d, want ok/conflict/gone", status)
+	}
+	record, err := env.deployments.FindByID(context.Background(), lease.DeploymentID)
+	if err != nil {
+		t.Fatalf("FindByID: %v", err)
+	}
+	if record.State != deployment.StateFailed || record.StateVersion != 4 {
+		t.Fatalf("state=%s version=%d", record.State, record.StateVersion)
 	}
 }

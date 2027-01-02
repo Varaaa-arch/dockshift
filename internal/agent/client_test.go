@@ -128,7 +128,8 @@ func TestHTTPClientPollNoTaskAndTask(t *testing.T) {
 					"ports":[{"container_port":8080,"host_port":0,"host_ip":""}],
 					"volumes":[],
 					"cpu_limit_nano":0,
-					"memory_limit_bytes":0
+					"memory_limit_bytes":0,
+					"healthcheck":{"enabled":false,"type":"","timeout_seconds":0,"interval_seconds":0,"failure_threshold":0,"http_path":"","http_port":0,"http_expected_status":0,"tcp_port":0}
 				}
 			}`)
 		}))
@@ -394,7 +395,7 @@ func TestHTTPClientRejectsMalformedSuccessResponses(t *testing.T) {
 				"kind":"deploy","image_tag":"v1","attempt":1,
 				"lease_token":"l","lease_expires_at":"not-a-time",
 				"deployment_state":"queued","deployment_state_version":0,
-				"config":{"image_repo":"ghcr.io/example/app","env":[],"ports":[],"volumes":[],"cpu_limit_nano":0,"memory_limit_bytes":0}
+				"config":{"image_repo":"ghcr.io/example/app","env":[],"ports":[],"volumes":[],"cpu_limit_nano":0,"memory_limit_bytes":0,"healthcheck":{"enabled":false,"type":"","timeout_seconds":0,"interval_seconds":0,"failure_threshold":0,"http_path":"","http_port":0,"http_expected_status":0,"tcp_port":0}}
 			}`,
 			call: func(ctx context.Context, c *HTTPClient) error {
 				_, err := c.PollTask(ctx)
@@ -410,7 +411,7 @@ func TestHTTPClientRejectsMalformedSuccessResponses(t *testing.T) {
 				"kind":"unknown","image_tag":"v1","attempt":1,
 				"lease_token":"l","lease_expires_at":"2026-01-02T00:02:00Z",
 				"deployment_state":"queued","deployment_state_version":0,
-				"config":{"image_repo":"ghcr.io/example/app","env":[],"ports":[],"volumes":[],"cpu_limit_nano":0,"memory_limit_bytes":0}
+				"config":{"image_repo":"ghcr.io/example/app","env":[],"ports":[],"volumes":[],"cpu_limit_nano":0,"memory_limit_bytes":0,"healthcheck":{"enabled":false,"type":"","timeout_seconds":0,"interval_seconds":0,"failure_threshold":0,"http_path":"","http_port":0,"http_expected_status":0,"tcp_port":0}}
 			}`,
 			call: func(ctx context.Context, c *HTTPClient) error {
 				_, err := c.PollTask(ctx)
@@ -425,7 +426,7 @@ func TestHTTPClientRejectsMalformedSuccessResponses(t *testing.T) {
 				"task_id":"t","deployment_id":"d","project_id":"p",
 				"kind":"deploy","image_tag":"v1","attempt":1,
 				"lease_token":"l","lease_expires_at":"2026-01-02T00:02:00Z",
-				"config":{"image_repo":"ghcr.io/example/app","env":[],"ports":[],"volumes":[],"cpu_limit_nano":0,"memory_limit_bytes":0}
+				"config":{"image_repo":"ghcr.io/example/app","env":[],"ports":[],"volumes":[],"cpu_limit_nano":0,"memory_limit_bytes":0,"healthcheck":{"enabled":false,"type":"","timeout_seconds":0,"interval_seconds":0,"failure_threshold":0,"http_path":"","http_port":0,"http_expected_status":0,"tcp_port":0}}
 			}`,
 			call: func(ctx context.Context, c *HTTPClient) error {
 				_, err := c.PollTask(ctx)

@@ -250,6 +250,7 @@ func TestAgentTaskHTTPPollAuthAndPayloadContract(t *testing.T) {
 	wantConfigKeys := []string{
 		"cpu_limit_nano",
 		"env",
+		"healthcheck",
 		"image_repo",
 		"memory_limit_bytes",
 		"ports",

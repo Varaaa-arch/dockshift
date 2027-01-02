@@ -10,6 +10,7 @@ var testStates = []State{
 	StatePulling,
 	StateStarting,
 	StateHealthcheck,
+	StateHealthy,
 	StateActive,
 	StateFailed,
 	StateRolledBack,
@@ -27,8 +28,11 @@ var validTransitions = map[[2]State]bool{
 	{StatePulling, StateFailed}:       true,
 	{StateStarting, StateHealthcheck}: true,
 	{StateStarting, StateFailed}:      true,
+	{StateHealthcheck, StateHealthy}:  true,
 	{StateHealthcheck, StateActive}:   true,
 	{StateHealthcheck, StateFailed}:   true,
+	{StateHealthy, StateActive}:       true,
+	{StateHealthy, StateFailed}:       true,
 	{StateActive, StateRolledBack}:    true,
 }
 
@@ -38,6 +42,7 @@ func TestStateConstants(t *testing.T) {
 		StatePulling:     "pulling",
 		StateStarting:    "starting",
 		StateHealthcheck: "healthcheck",
+		StateHealthy:     "healthy",
 		StateActive:      "active",
 		StateFailed:      "failed",
 		StateRolledBack:  "rolled_back",
@@ -140,7 +145,8 @@ func TestInProgressStates(t *testing.T) {
 		want := state == StateQueued ||
 			state == StatePulling ||
 			state == StateStarting ||
-			state == StateHealthcheck
+			state == StateHealthcheck ||
+			state == StateHealthy
 
 		if got := state.IsInProgress(); got != want {
 			t.Errorf(
